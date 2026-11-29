@@ -69,8 +69,8 @@ class ExperimentSet(gsim.AbstractExperimentSet):
         optimizer = torch.optim.Adam(net.parameters(), lr=0.01)
         training_history = net.fit(
             dataset,
-            f_loss,
-            optimizer,
+            f_loss=f_loss,
+            optimizer=optimizer,
             val_split=0.4,
             num_steps_report_training_loss=1000,
             num_steps_eval=100,  # This is required to plot the validation loss. 
@@ -130,8 +130,8 @@ class ExperimentSet(gsim.AbstractExperimentSet):
         )
         d_training_history = net.fit(
             dataset,
-            f_loss,
-            optimizer,
+            f_loss=f_loss,
+            optimizer=optimizer,
             lr_scheduler=lr_scheduler,
             num_steps_report_training_loss=10,
             val_split=0.2,
@@ -282,8 +282,8 @@ class ExperimentSet(gsim.AbstractExperimentSet):
 
             d_training_history = net.fit(
                 dataset,
-                f_loss,
-                optimizer,
+                f_loss=f_loss,
+                optimizer=optimizer,
                 val_split=0.2,
                 num_epochs=d_net["num_epochs"],
                 batch_size=200,
@@ -356,8 +356,8 @@ class ExperimentSet(gsim.AbstractExperimentSet):
                 min_lr=5e-5,
             )
             return net.fit(train_dataset,
-                           f_loss,
-                           optimizer,
+                           f_loss=f_loss,
+                           optimizer=optimizer,
                            lr_scheduler=lr_scheduler,
                            dataset_val=val_dataset,
                            num_steps=num_steps,
@@ -585,7 +585,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
         net_a = SignalNet(data_adapter=SignalAdapter(), normalizer="both")
         hist_a = net_a.fit(
             dataset_train,
-            f_loss,
+            f_loss=f_loss,
             optimizer=torch.optim.Adam(net_a.parameters(), lr=1e-3),
             dataset_val=dataset_val,
             num_epochs=30,
@@ -616,7 +616,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
         # will receive spec.input_already_preprocessed=True.
         hist_b = net_b.fit(
             adapted_train,
-            f_loss,
+            f_loss=f_loss,
             optimizer=torch.optim.Adam(net_b.parameters(), lr=1e-3),
             dataset_val=adapted_val,
             num_epochs=30,
@@ -715,8 +715,8 @@ class ExperimentSet(gsim.AbstractExperimentSet):
             min_lr=1e-4,
         )
         d_training_history = net.fit(dataset,
-                                     f_loss,
-                                     optimizer,
+                                     f_loss=f_loss,
+                                     optimizer=optimizer,
                                      lr_scheduler=lr_scheduler,
                                      val_split=0.2,
                                      num_steps=50000,
@@ -825,7 +825,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
         net = DenoisingNet(data_adapter=DenoisingAdapter(), normalizer="both")
         hist = net.fit(
             dataset_train,
-            f_loss,
+            f_loss=f_loss,
             optimizer=torch.optim.Adam(net.parameters(), lr=1e-3),
             dataset_val=dataset_val,
             num_epochs=30,
@@ -961,8 +961,8 @@ class ExperimentSet(gsim.AbstractExperimentSet):
         num_steps = 3000
         hist = net.fit(
             dataset_train,
-            f_loss,
-            optimizer,
+            f_loss=f_loss,
+            optimizer=optimizer,
             dataset_val=
             dataset_val,  # val_split must be None (default) for IterableDataset
             num_steps=num_steps,
@@ -1103,8 +1103,8 @@ class ExperimentSet(gsim.AbstractExperimentSet):
 
         hist = net.fit(
             dataset,
-            _per_row_mse,
-            optimizer,
+            f_loss=_per_row_mse,
+            optimizer=optimizer,
             num_steps=300,
             batch_size=2,
             shuffle=True,
@@ -1244,8 +1244,8 @@ class ExperimentSet(gsim.AbstractExperimentSet):
 
         hist = net.fit(
             dataset_train,
-            _per_row_weighted_mse,
-            optimizer,
+            f_loss=_per_row_weighted_mse,
+            optimizer=optimizer,
             num_steps=300,
             batch_size=2,
             shuffle=True,
