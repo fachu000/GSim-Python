@@ -1740,6 +1740,18 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             TrainingHistory: An object containing the training history.
         """
 
+        # Catch arguments passed in the wrong order, e.g. `fit(dataset, f_loss,
+        # optimizer)`, which otherwise fail much later with an obscure error.
+        if not isinstance(optimizer, torch.optim.Optimizer):
+            raise TypeError(
+                "`optimizer` must be a torch.optim.Optimizer, but got "
+                f"{type(optimizer).__name__}. Note that the argument order is "
+                "fit(dataset, optimizer, f_loss, ...); consider passing "
+                "`optimizer` and `f_loss` as keyword arguments.")
+        if f_loss is not None and not callable(f_loss):
+            raise TypeError(f"`f_loss` must be callable or None, but got "
+                            f"{type(f_loss).__name__}.")
+
         # A sequence (e.g. a list) of examples is wrapped in a Dataset, as in
         # `predict`.
         if not isinstance(dataset, Dataset):

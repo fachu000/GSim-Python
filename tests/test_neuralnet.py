@@ -546,6 +546,22 @@ def test_evaluate_f_ci_sets_the_confidence_interval():
                      max_hci=0.1)
 
 
+class TestArgumentTypes:
+    """`fit` rejects arguments passed in the wrong order with a clear error."""
+
+    def test_loss_passed_as_optimizer(self):
+        net = _TrainableNet()
+        optimizer = torch.optim.Adam(net.parameters(), lr=1e-2)
+        with pytest.raises(TypeError, match="torch.optim.Optimizer"):
+            net.fit(_TinyDataset(), _mse, optimizer, num_steps=1)
+
+    def test_non_callable_loss(self):
+        net = _TrainableNet()
+        optimizer = torch.optim.Adam(net.parameters(), lr=1e-2)
+        with pytest.raises(TypeError, match="f_loss"):
+            net.fit(_TinyDataset(), optimizer, 3, num_steps=1)
+
+
 class TestFitStepIntervals:
     """End-to-end tests for resolve_fit_schedule logic inside NeuralNet.fit."""
 
