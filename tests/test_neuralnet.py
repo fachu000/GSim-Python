@@ -551,7 +551,7 @@ class TestSaveHistIsAtomic:
     history file intact."""
 
     def test_interrupted_save_keeps_previous_history(self, tmp_path,
-                                                      monkeypatch):
+                                                     monkeypatch):
         net = _TrainableNet(nn_folder=str(tmp_path))
         hist = TrainingHistory()
         hist.l_val_loss = [(0, 1.0)]
@@ -619,8 +619,8 @@ class TestConfidenceIntervalsInHistory:
             assert [t[0] for t in lt_cis] == [t[0] for t in lt_vals]
             for (_, val), (_, lower, upper) in zip(lt_vals, lt_cis):
                 assert lower < val < upper
-        assert len(self._curves_with_band(
-            NeuralNet.plot_training_history(hist))) > 0
+        assert len(
+            self._curves_with_band(NeuralNet.plot_training_history(hist))) > 0
 
     def test_no_cis_without_f_ci(self):
         hist = self._fit(f_ci=None)

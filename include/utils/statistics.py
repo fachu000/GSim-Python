@@ -105,5 +105,7 @@ def mean_and_ci(
         "the CI as a tuple (lower, upper).",
         DeprecationWarning,
         stacklevel=2)
-    mean, (lower, upper) = mean_and_ci_clt(values, weights=weights, alpha=alpha)
+    mean, (lower, upper) = mean_and_ci_clt(values,
+                                           weights=weights,
+                                           alpha=alpha)
     return mean, (upper - lower) / 2

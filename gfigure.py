@@ -2094,14 +2094,16 @@ def plot_example_figure(ind_example):
         v_mean = np.array([mean for mean, _ in l_mean_and_ci])
         v_lower = np.array([lower for _, (lower, _) in l_mean_and_ci])
         v_upper = np.array([upper for _, (_, upper) in l_mean_and_ci])
-        G = GFigure(xaxis=v_num_samples,
-                    yaxis=v_mean,
-                    ylower=v_lower,
-                    yupper=v_upper,
-                    xlabel='Number of samples N',
-                    ylabel='Estimated constant',
-                    title='Average of noisy observations of a constant and CI error bands',
-                    legend='Running average and 95% CI')
+        G = GFigure(
+            xaxis=v_num_samples,
+            yaxis=v_mean,
+            ylower=v_lower,
+            yupper=v_upper,
+            xlabel='Number of samples N',
+            ylabel='Estimated constant',
+            title=
+            'Average of noisy observations of a constant and CI error bands',
+            legend='Running average and 95% CI')
         G.add_curve(xaxis=v_num_samples,
                     yaxis=np.full(len(v_num_samples), true_mean),
                     styles='--k',

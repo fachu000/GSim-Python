@@ -1304,7 +1304,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
               `self.nn_folder`.
         """
 
-        # Run all checks first, before any file is changed. 
+        # Run all checks first, before any file is changed.
 
         if self.nn_folder is None:
             raise ValueError("Cannot import parameters: `nn_folder` is None.")
@@ -2532,14 +2532,14 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             NeuralNet._plot_live(nn_folder, interval, file_name)
             return None
 
-        plot_process = multiprocessing.Process(
-            target=NeuralNet._plot_live,
-            kwargs={
-                "nn_folder": nn_folder,
-                "interval": interval,
-                "file_name": file_name,
-                "in_background_process": True
-            })
+        plot_process = multiprocessing.Process(target=NeuralNet._plot_live,
+                                               kwargs={
+                                                   "nn_folder": nn_folder,
+                                                   "interval": interval,
+                                                   "file_name": file_name,
+                                                   "in_background_process":
+                                                   True
+                                               })
         # Daemonic, so that it is terminated when the parent process exits,
         # e.g. when training is interrupted. Otherwise, the parent would wait
         # for it at exit.
@@ -3024,8 +3024,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             for key in l_keys:
                 lt_step_vals = getattr(hist, key)
                 if len(lt_step_vals):
-                    l_label_data.append(
-                        (key, lt_step_vals, get_ci(hist, key)))
+                    l_label_data.append((key, lt_step_vals, get_ci(hist, key)))
             if not len(l_label_data):
                 return None
             G = GFigure()
