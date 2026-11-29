@@ -562,6 +562,66 @@ class TestArgumentTypes:
             net.fit(_TinyDataset(), optimizer, 3, num_steps=1)
 
 
+class TestConfidenceIntervalsInHistory:
+    """`fit` stores the CIs of the static loss evaluations in the history, and
+    `plot_training_history` plots them as bands."""
+
+    def _fit(self, **kwargs):
+        net = _TrainableNet()
+        return net.fit(_TinyDataset(),
+                       torch.optim.Adam(net.parameters(), lr=1e-2),
+                       _mse,
+                       dataset_val=_TinyDataset(size=10, seed=1),
+                       num_steps=8,
+                       batch_size=5,
+                       num_steps_eval=4,
+                       obtain_static_training_loss=True,
+                       restore_best_checkpoint=False,
+                       **kwargs)
+
+    @staticmethod
+    def _curves_with_band(l_G):
+        return [
+            curve for G in l_G for subplot in G.l_subplots
+            if subplot is not None for curve in subplot.l_curves
+            if getattr(curve, "ylower", None) is not None
+            and len(curve.ylower) > 0
+        ]
+
+    def test_fit_stores_the_cis(self):
+        hist = self._fit()
+        for key in ["l_train_loss", "l_val_loss"]:
+            lt_vals = getattr(hist, key)
+            lt_cis = getattr(hist, key + "_ci")
+            assert [t[0] for t in lt_cis] == [t[0] for t in lt_vals]
+            for (_, val), (_, lower, upper) in zip(lt_vals, lt_cis):
+                assert lower < val < upper
+        assert len(self._curves_with_band(
+            NeuralNet.plot_training_history(hist))) > 0
+
+    def test_no_cis_without_f_ci(self):
+        hist = self._fit(f_ci=None)
+        assert len(hist.l_val_loss) > 0
+        assert hist.l_train_loss_ci == [] and hist.l_val_loss_ci == []
+        assert self._curves_with_band(
+            NeuralNet.plot_training_history(hist)) == []
+
+    def test_histories_without_cis_still_load_and_plot(self):
+        hist = self._fit()
+        state = dict(hist.__dict__)
+        for key in [
+                "l_train_loss_ci", "l_val_loss_ci",
+                "l_unnormalized_train_loss_ci", "l_unnormalized_val_loss_ci"
+        ]:
+            del state[key]
+        old_hist = TrainingHistory.__new__(TrainingHistory)
+        old_hist.__setstate__(state)
+        old_hist = pickle.loads(pickle.dumps(old_hist))
+        assert old_hist.l_val_loss_ci == []
+        assert self._curves_with_band(
+            NeuralNet.plot_training_history(old_hist)) == []
+
+
 class TestFitStepIntervals:
     """End-to-end tests for resolve_fit_schedule logic inside NeuralNet.fit."""
 

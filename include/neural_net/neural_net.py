@@ -187,6 +187,15 @@ class TrainingHistory():
         self.l_unnormalized_train_loss = []
         self.l_unnormalized_val_loss = []
 
+        # Confidence intervals (CIs) of the losses above, as lists of
+        # (ind_step, lower, upper). An entry is added only when the CI is
+        # computed (i.e., `f_ci` is not None in `fit`), so these lists may be
+        # shorter than the lists above or empty.
+        self.l_train_loss_ci = []
+        self.l_val_loss_ci = []
+        self.l_unnormalized_train_loss_ci = []
+        self.l_unnormalized_val_loss_ci = []
+
         # Forgetting factor used to compute the moving estimate of the training
         # loss. Set by `fit`. The moving estimate is recomputed on demand from
         # `l_train_loss_per_step` via `TrainingHistory.compute_train_loss_me`.
@@ -207,6 +216,12 @@ class TrainingHistory():
                 and "l_batch_length_per_step" in state):
             state["l_num_loss_vals_per_step"] = state.pop(
                 "l_batch_length_per_step")
+        # Histories pickled before the CIs were stored have no CI lists.
+        for key in [
+                "l_train_loss_ci", "l_val_loss_ci",
+                "l_unnormalized_train_loss_ci", "l_unnormalized_val_loss_ci"
+        ]:
+            state.setdefault(key, [])
         self.__dict__.update(state)
 
     @property
@@ -2021,6 +2036,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     max_num_loss_vals=static_max_num_loss_vals,
                     f_ci=f_ci)
                 hist.l_train_loss += [(ind_step, m)]
+                if ci is not None:
+                    hist.l_train_loss_ci += [(ind_step, *ci)]
                 l_str_log.append("train loss = " +
                                  get_log_loss_str(hist.l_train_loss, ci))
             if dataloader_val is not None:
@@ -2032,6 +2049,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     max_num_loss_vals=static_max_num_loss_vals,
                     f_ci=f_ci)
                 hist.l_val_loss += [(ind_step, m)]
+                if ci is not None:
+                    hist.l_val_loss_ci += [(ind_step, *ci)]
                 l_str_log.append("val loss = " +
                                  get_log_loss_str(hist.l_val_loss, ci))
                 if keep_best_val_weights:
@@ -2047,6 +2066,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     max_num_loss_vals=static_max_num_loss_vals,
                     f_ci=f_ci)
                 hist.l_unnormalized_train_loss += [(ind_step, m)]
+                if ci is not None:
+                    hist.l_unnormalized_train_loss_ci += [(ind_step, *ci)]
                 l_str_log.append(
                     "unnormalized train loss = " +
                     get_log_loss_str(hist.l_unnormalized_train_loss, ci))
@@ -2061,6 +2082,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     max_num_loss_vals=static_max_num_loss_vals,
                     f_ci=f_ci)
                 hist.l_unnormalized_val_loss += [(ind_step, m)]
+                if ci is not None:
+                    hist.l_unnormalized_val_loss_ci += [(ind_step, *ci)]
                 l_str_log.append(
                     "unnormalized val loss = " +
                     get_log_loss_str(hist.l_unnormalized_val_loss, ci))
@@ -2746,14 +2769,77 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
 
             return l_x_solid, l_y_solid, l_x_dotted, l_y_dotted
 
+        def get_ci(hist: TrainingHistory, key: str) -> list | None:
+            """Returns the list of (ind_step, lower, upper) tuples with the
+            confidence intervals of `hist.<key>`, or None if `hist` contains
+            none, e.g. because they were not computed or because `hist` was
+            created with an older version of NeuralNet (before CIs were
+            stored)."""
+            return getattr(hist, f"{key}_ci", None) or None
+
         def plot_keys(l_label_data, margin_coef=0.1):
-            """`l_label_data`: list of (label, lt_step_values) pairs."""
+            """Returns a Subplot with one curve per entry of `l_label_data`.
+
+            Besides its arguments, this function uses the following arguments of
+            the enclosing `plot_training_history`:
+
+            - `hist.l_step_inds_started_training` and
+              `hist.l_step_inds_checkpoints`, which determine the steps of each
+              training session (cf. `get_session_history_steps`).
+
+            - `first_step_to_plot`, `logx`, and `logy`, which determine the axis
+              limits and scales.
+
+            Args:
+
+                `l_label_data`: list of (label, lt_step_values, lt_step_cis)
+                tuples, one per curve.
+
+                - `label` (str) is the legend of the curve, typically the name
+                  of the attribute of `hist` that holds the values, e.g.
+                  "l_val_loss".
+
+                - `lt_step_values` is a list of (ind_step, value) tuples sorted
+                  by `ind_step`, e.g. `hist.l_val_loss`. Steps need not be
+                  consecutive. An empty list yields a placeholder curve, which
+                  is needed when the figure is refreshed in a live plot.
+
+                - `lt_step_cis` is None or a list of (ind_step, lower, upper)
+                  tuples, e.g. `get_ci(hist, "l_val_loss")`. If provided, the
+                  interval [lower, upper] is plotted as a band around the curve.
+                  Steps of `lt_step_values` without an interval get no band, and
+                  intervals at other steps are ignored.
+
+                `margin_coef`: the vertical margin added above and below the
+                plotted values, as a fraction of their range.
+
+            The values at steps that do not belong to the history of the current
+            session (cf. `get_session_history_steps`) are plotted with a dotted
+            line and the rest with a solid line.
+            """
+
+            def get_conf_bands(l_x, lt_step_cis) -> tuple[dict, dict]:
+                """Returns the confidence bands of the dotted and of the solid
+                curve packed in two dicts. Both are empty if `lt_step_cis` is
+                None or empty. Steps in `l_x` without a CI get NaN bounds, i.e.,
+                no band."""
+                if not lt_step_cis:
+                    return {}, {}
+                d_ci = {t[0]: (t[1], t[2]) for t in lt_step_cis}
+                l_lower = [d_ci.get(x, (np.nan, np.nan))[0] for x in l_x]
+                l_upper = [d_ci.get(x, (np.nan, np.nan))[1] for x in l_x]
+                _, l_lower_solid, _, l_lower_dotted = split_data_by_session_history(
+                    l_x, l_lower, l_session_steps, current_session_start)
+                _, l_upper_solid, _, l_upper_dotted = split_data_by_session_history(
+                    l_x, l_upper, l_session_steps, current_session_start)
+                return (dict(ylower=l_lower_dotted, yupper=l_upper_dotted),
+                        dict(ylower=l_lower_solid, yupper=l_upper_solid))
 
             def get_first_step_to_plot():
                 if first_step_to_plot is not None:
                     return first_step_to_plot
                 min_step = np.inf
-                for _, lt_step_values in l_label_data:
+                for _, lt_step_values, _ in l_label_data:
                     if len(lt_step_values) == 0:
                         continue
                     step_values = [t[0] for t in lt_step_values]
@@ -2765,7 +2851,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 min_y_value = np.inf
                 max_x_value = -np.inf
                 min_x_value = get_first_step_to_plot()
-                for _, lt_step_values in l_label_data:
+                for _, lt_step_values, _ in l_label_data:
                     # Keep those values within x range
                     lt_step_values = [(t[0], t[1]) for t in lt_step_values
                                       if t[0] >= min_x_value]
@@ -2785,7 +2871,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             current_session_start = hist.l_step_inds_started_training[
                 -1] if hist.l_step_inds_started_training else 0
 
-            for ind_key, (label, lt_step_values) in enumerate(l_label_data):
+            for ind_key, (label, lt_step_values,
+                          lt_step_cis) in enumerate(l_label_data):
                 if len(lt_step_values) == 0:
                     # Add a placeholder to be modified later in case of dynamic plotting
                     s1.add_curve(yaxis=[np.nan], legend="_")
@@ -2799,16 +2886,21 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 l_x_solid, l_y_solid, l_x_dotted, l_y_dotted = split_data_by_session_history(
                     l_x, l_y, l_session_steps, current_session_start)
 
+                d_dotted_conf_band, d_solid_conf_band = get_conf_bands(
+                    l_x, lt_step_cis)
+
                 if l_x_dotted:
                     s1.add_curve(xaxis=l_x_dotted,
                                  yaxis=l_y_dotted,
                                  legend="_",
-                                 styles=f":#{ind_key}")
+                                 styles=f":#{ind_key}",
+                                 **d_dotted_conf_band)
                 if l_x_solid:
                     s1.add_curve(xaxis=l_x_solid,
                                  yaxis=l_y_solid,
                                  legend=label,
-                                 styles=f"-#{ind_key}")
+                                 styles=f"-#{ind_key}",
+                                 **d_solid_conf_band)
 
             # Set axis limits
             min_x_value, max_x_value, min_y_value, max_y_value = get_axis_limits(
@@ -2876,9 +2968,12 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 return [(s, l_ema[s]) for s in l_query_steps]
 
             l_train_loss_me = make_train_loss_me_points()
-            s1 = plot_keys([("l_train_loss_me", l_train_loss_me),
-                            ("l_train_loss", hist.l_train_loss),
-                            ("l_val_loss", hist.l_val_loss)])
+            s1 = plot_keys([
+                ("l_train_loss_me", l_train_loss_me, None),
+                ("l_train_loss", hist.l_train_loss,
+                 get_ci(hist, "l_train_loss")),
+                ("l_val_loss", hist.l_val_loss, get_ci(hist, "l_val_loss")),
+            ])
             plot_restored_checkpoints_and_session_starts(s1, hist)
             s2 = Subplot(xlabel="Step",
                          ylabel="Learning rate",
@@ -2896,7 +2991,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             for key in l_keys:
                 lt_step_vals = getattr(hist, key)
                 if len(lt_step_vals):
-                    l_label_data.append((key, lt_step_vals))
+                    l_label_data.append(
+                        (key, lt_step_vals, get_ci(hist, key)))
             if not len(l_label_data):
                 return None
             G = GFigure()

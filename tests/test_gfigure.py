@@ -336,3 +336,35 @@ def test_add_whiskers_curve_custom_stats_and_yaxis():
 def test_add_whiskers_curve_wrong_xaxis_length():
     with pytest.raises(ValueError):
         GFigure().add_whiskers_curve(np.random.randn(3, 10), xaxis=[0, 1])
+
+
+def test_refreshing_figure_draws_decorations_on_their_subplot_once():
+    """When a periodically refreshing figure (e.g. a live plot) is updated, the
+    bands and whiskers of a curve are drawn on its own subplot rather than on
+    the current axes, and those of the previous refresh are removed."""
+    num_refreshes = 0
+
+    def make_figure():
+        G = GFigure(num_subplot_rows=2)
+        G.select_subplot(0)
+        G.add_curve(xaxis=[0, 1, 2],
+                    yaxis=[1., 2., 3.],
+                    ylower=[0.5, 1.5, 2.5],
+                    yupper=[1.5, 2.5, 3.5 + num_refreshes],
+                    whiskers=L_WHISKERS)
+        G.select_subplot(1)
+        G.add_curve(xaxis=[0, 1, 2], yaxis=[3., 2., 1.])
+        return G
+
+    G = GFigure.make_periodically_refreshing_figure(make_figure)
+    G.plot()
+    l_axes = [s.axes for s in G.l_subplots]
+    l_counts = [(len(ax.collections), len(ax.lines)) for ax in l_axes]
+    for _ in range(3):
+        num_refreshes += 1
+        G.f_update()
+        G.plot()
+        assert [(len(ax.collections), len(ax.lines))
+                for ax in l_axes] == l_counts
+    assert l_counts[1][0] == 0
+    plt.close("all")
