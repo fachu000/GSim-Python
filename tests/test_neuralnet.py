@@ -645,6 +645,39 @@ class TestConfidenceIntervalsInHistory:
             NeuralNet.plot_training_history(old_hist)) == []
 
 
+class TestPlotTrainingHistory:
+    """Legends and optional learning-rate subplot of `plot_training_history`."""
+
+    def _hist(self):
+        net = _TrainableNet()
+        return net.fit(_TinyDataset(),
+                       torch.optim.Adam(net.parameters(), lr=1e-2),
+                       _mse,
+                       dataset_val=_TinyDataset(size=10, seed=1),
+                       num_steps=8,
+                       batch_size=5,
+                       num_steps_eval=4,
+                       obtain_static_training_loss=True,
+                       restore_best_checkpoint=False)
+
+    def test_legends_are_readable(self):
+        G = NeuralNet.plot_training_history(self._hist())[0]
+        l_legends = [c.legend_str for c in G.l_subplots[0].l_curves]
+        assert "Validation loss" in l_legends
+        assert "Training loss" in l_legends
+        assert not any(legend.startswith("l_") for legend in l_legends)
+
+    def test_plot_lr(self):
+        hist = self._hist()
+        l_ylabels = [
+            s.ylabel
+            for s in NeuralNet.plot_training_history(hist)[0].l_subplots
+        ]
+        assert "Learning rate" in l_ylabels
+        G = NeuralNet.plot_training_history(hist, plot_lr=False)[0]
+        assert [s.ylabel for s in G.l_subplots] == ["Loss"]
+
+
 class TestFitStepIntervals:
     """End-to-end tests for resolve_fit_schedule logic inside NeuralNet.fit."""
 

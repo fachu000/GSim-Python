@@ -1342,8 +1342,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             if os.path.exists(src_normalizer_file):
                 is_in_nn_folder = os.path.abspath(
                     normalizer.folder) == os.path.abspath(self.nn_folder)
-                if not is_in_nn_folder and os.path.exists(
-                        dst_normalizer_file):
+                if not is_in_nn_folder and os.path.exists(dst_normalizer_file):
                     raise ValueError(
                         f"The normalizer stores its parameters in "
                         f"{dst_normalizer_file}, outside {self.nn_folder}. "
@@ -1351,7 +1350,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                         "shared with other networks. To prevent data loss, "
                         "import_parameters does not overwrite normalizer files in these "
                         f" cases. If this is intentional, delete {dst_normalizer_file} "
-                         " and try again.")
+                        " and try again.")
                 b_import_normalizer = True
             elif os.path.exists(dst_normalizer_file):
                 gsim_logger.warning(
@@ -2174,24 +2173,19 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             if self.nn_folder is None:
                 return
             self.save_weights_to_path(self.weight_file_path)
-            save_optimizer_state(
-                self.optimizer_state_file_path)
+            save_optimizer_state(self.optimizer_state_file_path)
             if lr_scheduler is not None:
-                save_lr_scheduler_state(
-                    self.lr_scheduler_state_file_path)
+                save_lr_scheduler_state(self.lr_scheduler_state_file_path)
 
             hist.l_step_inds_checkpoints.append(ind_step)
             self.save_hist(hist)
 
         def load_checkpoint():
             assert self.nn_folder is not None
-            self.load_weights_from_path(
-                self.weight_file_path)
-            load_optimizer_state(
-                self.optimizer_state_file_path)
+            self.load_weights_from_path(self.weight_file_path)
+            load_optimizer_state(self.optimizer_state_file_path)
             if lr_scheduler is not None:
-                load_lr_scheduler_state(
-                    self.lr_scheduler_state_file_path)
+                load_lr_scheduler_state(self.lr_scheduler_state_file_path)
 
         def save_optimizer_state(path):
             torch.save({"state": optimizer.state_dict()}, path)
@@ -2242,7 +2236,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     ema = hist.compute_train_loss_me(
                         training_loss_forgetting_factor)
                     l_ref_tvals = [(s, ema[s])
-                                   for s in hist.l_reported_train_loss_me_steps]
+                                   for s in hist.l_reported_train_loss_me_steps
+                                   ]
             else:
                 l_ref_tvals = hist.l_val_loss
             l_vals = [t[1] for t in l_ref_tvals]
@@ -2334,11 +2329,9 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     f"Ignoring {self.stop_file_path}, created before this "
                     "session started.")
                 self._retire_stop_file()
-            load_optimizer_state(
-                self.optimizer_state_file_path)
+            load_optimizer_state(self.optimizer_state_file_path)
             if lr_scheduler is not None:
-                load_lr_scheduler_state(
-                    self.lr_scheduler_state_file_path)
+                load_lr_scheduler_state(self.lr_scheduler_state_file_path)
 
         # Live plotting
         lpprocess = None
@@ -2389,8 +2382,9 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
 
                 # Moving-metric reporting
                 if (num_steps_report_training_loss is not None and ind_step
-                        and ind_step % num_steps_report_training_loss == 0
-                    ) or (b_consider_saving_checkpoint and ind_step > 0):
+                        and ind_step % num_steps_report_training_loss
+                        == 0) or (b_consider_saving_checkpoint
+                                  and ind_step > 0):
                     # Not reported when ind_step == 0 because that potentially
                     # results in a very noisy value which may ruin reporting the
                     # best value so far.
@@ -2507,10 +2501,11 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             G.show()
 
     @staticmethod
-    def live_plot(nn_folder: str,
-                  interval=1000,
-                  background: bool = False,
-                  file_name: str | None = None) -> multiprocessing.Process | None:
+    def live_plot(
+            nn_folder: str,
+            interval=1000,
+            background: bool = False,
+            file_name: str | None = None) -> multiprocessing.Process | None:
         """
         It starts a figure that is periodically refreshed to show the latest
         training history stored in `nn_folder`.
@@ -2686,7 +2681,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                               logx=False,
                               logy=False,
                               max_train_loss_me_points: int = 500,
-                              plot_num_loss_vals_per_step: bool = False):
+                              plot_num_loss_vals_per_step: bool = False,
+                              plot_lr: bool = True):
         """
         Plots the training history of a neural network.
 
@@ -2711,13 +2707,14 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 the first figure. This is useful e.g. to inspect gradient
                 accumulation, where the number of loss values per step can
                 exceed the batch size. Defaults to False.
+            plot_lr (bool, optional): If True, the first figure contains a
+                subplot with the learning rate. Defaults to True.
 
         Returns:
             list[GFigure]: A list of GFigure objects. The first figure shows
-            loss
-                curves (train_loss_me, train_loss, val_loss) and learning rate
-                evolution. Additional figures show unnormalized losses if
-                available.
+                the loss curves (training loss moving average, training loss,
+                validation loss) and, if `plot_lr`, the learning rate. An
+                additional figure shows the unnormalized losses if available.
         """
 
         def split_data_by_session_history(l_x, l_y, l_session_steps,
@@ -2802,6 +2799,15 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
 
             return l_x_solid, l_y_solid, l_x_dotted, l_y_dotted
 
+        # Legends of the curves of the attributes of `hist`.
+        D_LEGENDS = {
+            "l_train_loss_me": "Training loss (moving average)",
+            "l_train_loss": "Training loss",
+            "l_val_loss": "Validation loss",
+            "l_unnormalized_train_loss": "Unnormalized training loss",
+            "l_unnormalized_val_loss": "Unnormalized validation loss",
+        }
+
         def get_ci(hist: TrainingHistory, key: str) -> list | None:
             """Returns the list of (ind_step, lower, upper) tuples with the
             confidence intervals of `hist.<key>`, or None if `hist` contains
@@ -2810,8 +2816,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             stored)."""
             return getattr(hist, f"{key}_ci", None) or None
 
-        def plot_keys(l_label_data, margin_coef=0.1):
-            """Returns a Subplot with one curve per entry of `l_label_data`.
+        def plot_keys(l_key_data, margin_coef=0.1):
+            """Returns a Subplot with one curve per entry of `l_key_data`.
 
             Besides its arguments, this function uses the following arguments of
             the enclosing `plot_training_history`:
@@ -2825,12 +2831,13 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
 
             Args:
 
-                `l_label_data`: list of (label, lt_step_values, lt_step_cis)
+                `l_key_data`: list of (key, lt_step_values, lt_step_cis)
                 tuples, one per curve.
 
-                - `label` (str) is the legend of the curve, typically the name
-                  of the attribute of `hist` that holds the values, e.g.
-                  "l_val_loss".
+                - `key` (str) identifies the curve, typically as the name of
+                  the attribute of `hist` that holds the values, e.g.
+                  "l_val_loss". The legend of the curve is `D_LEGENDS[key]`,
+                  or `key` itself if `D_LEGENDS` has no entry for it.
 
                 - `lt_step_values` is a list of (ind_step, value) tuples sorted
                   by `ind_step`, e.g. `hist.l_val_loss`. Steps need not be
@@ -2872,7 +2879,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 if first_step_to_plot is not None:
                     return first_step_to_plot
                 min_step = np.inf
-                for _, lt_step_values, _ in l_label_data:
+                for _, lt_step_values, _ in l_key_data:
                     if len(lt_step_values) == 0:
                         continue
                     step_values = [t[0] for t in lt_step_values]
@@ -2884,7 +2891,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 min_y_value = np.inf
                 max_x_value = -np.inf
                 min_x_value = get_first_step_to_plot()
-                for _, lt_step_values, _ in l_label_data:
+                for _, lt_step_values, _ in l_key_data:
                     # Keep those values within x range
                     lt_step_values = [(t[0], t[1]) for t in lt_step_values
                                       if t[0] >= min_x_value]
@@ -2904,8 +2911,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             current_session_start = hist.l_step_inds_started_training[
                 -1] if hist.l_step_inds_started_training else 0
 
-            for ind_key, (label, lt_step_values,
-                          lt_step_cis) in enumerate(l_label_data):
+            for ind_key, (key, lt_step_values,
+                          lt_step_cis) in enumerate(l_key_data):
                 if len(lt_step_values) == 0:
                     # Add a placeholder to be modified later in case of dynamic plotting
                     s1.add_curve(yaxis=[np.nan], legend="_")
@@ -2931,7 +2938,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 if l_x_solid:
                     s1.add_curve(xaxis=l_x_solid,
                                  yaxis=l_y_solid,
-                                 legend=label,
+                                 legend=D_LEGENDS.get(key, key),
                                  styles=f"-#{ind_key}",
                                  **d_solid_conf_band)
 
@@ -3008,27 +3015,30 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 ("l_val_loss", hist.l_val_loss, get_ci(hist, "l_val_loss")),
             ])
             plot_restored_checkpoints_and_session_starts(s1, hist)
-            s2 = Subplot(xlabel="Step",
-                         ylabel="Learning rate",
-                         sharex=True,
-                         logx=logx)
-            s2.xlim = s1.xlim
-            s2.add_curve(yaxis=hist.l_lr if len(hist.l_lr) > 0 else [np.nan])
             G = GFigure()
-            G.l_subplots = [s1, s2]
+            G.l_subplots = [s1]
+            if plot_lr:
+                s2 = Subplot(xlabel="Step",
+                             ylabel="Learning rate",
+                             sharex=True,
+                             logx=logx)
+                s2.xlim = s1.xlim
+                s2.add_curve(
+                    yaxis=hist.l_lr if len(hist.l_lr) > 0 else [np.nan])
+                G.l_subplots.append(s2)
             return G
 
         def plot_unnormalized_loss():
             l_keys = ["l_unnormalized_train_loss", "l_unnormalized_val_loss"]
-            l_label_data = []
+            l_key_data = []
             for key in l_keys:
                 lt_step_vals = getattr(hist, key)
                 if len(lt_step_vals):
-                    l_label_data.append((key, lt_step_vals, get_ci(hist, key)))
-            if not len(l_label_data):
+                    l_key_data.append((key, lt_step_vals, get_ci(hist, key)))
+            if not len(l_key_data):
                 return None
             G = GFigure()
-            G.l_subplots = [plot_keys(l_label_data)]
+            G.l_subplots = [plot_keys(l_key_data)]
             return G
 
         def plot_num_loss_vals_per_step_subplot(G: GFigure):
