@@ -5,6 +5,7 @@ import logging
 import os
 import pickle
 import shutil
+import signal
 import multiprocessing
 import warnings
 from filelock import FileLock
@@ -2435,7 +2436,10 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
         # Terminate the plotting process if running
         if lpprocess is not None:
             lpprocess.terminate()
-            lpprocess.join()
+            lpprocess.join(timeout=5)
+            if lpprocess.is_alive():
+                lpprocess.kill()
+                lpprocess.join()
 
         return hist
 
@@ -2469,6 +2473,40 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 and ind_step % num_steps_checkpoint == 0)
 
     @staticmethod
+    def _plot_live(nn_folder: str,
+                   interval: int,
+                   file_name: str | None,
+                   in_background_process: bool = False):
+        """Shows a figure with the training history stored in `nn_folder` and
+        refreshes it every `interval` ms. It blocks until the figure is
+        closed.
+
+        `in_background_process` must be True when this function runs in the
+        process started by `live_plot(background=True)`, and False otherwise.
+        If True, the default SIGTERM handler of the process is restored, which
+        must not be done in the calling process of `live_plot`. The reason is
+        that the background process may inherit a SIGTERM handler that raises
+        KeyboardInterrupt (e.g. the one installed by run_experiment.py, which
+        is re-imported in the child when processes are spawned). Such an
+        exception is swallowed by the event loop of the figure, so
+        `Process.terminate()` would not stop the process and `fit` would wait
+        forever for it. Restoring the default handler makes SIGTERM terminate
+        the process.
+        """
+        if in_background_process:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+        def make_figure():
+            hist = NeuralNet.load_hist_from_folder(nn_folder, file_name)
+            return NeuralNet.plot_training_history(hist)[0]
+
+        G = GFigure.make_periodically_refreshing_figure(
+            f_make_figure=make_figure, interval=interval)
+        if G is not None:
+            G.plot()
+            G.show()
+
+    @staticmethod
     def live_plot(nn_folder: str,
                   interval=1000,
                   background: bool = False,
@@ -2484,40 +2522,30 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             `interval`: refresh interval in milliseconds.
 
             `background`: If True, the live plot is started in a separate
-            process and a handle to this process is returned. 
+            process and a handle to this process is returned. Otherwise, this
+            function blocks until the figure is closed and returns None.
 
             `file_name`: name of the training-history file; defaults to
             `DEFAULT_HIST_FILE_NAME` (cf. `load_hist_from_folder`).
         """
+        if not background:
+            NeuralNet._plot_live(nn_folder, interval, file_name)
+            return None
 
-        def launch_in_background() -> 'multiprocessing.Process':
-            """
-            It starts a separate process that does the plotting.
-            """
-
-            # Start the live plotting in a separate process
-            plot_process = multiprocessing.Process(target=NeuralNet.live_plot,
-                                                   kwargs={
-                                                       "nn_folder": nn_folder,
-                                                       "interval": interval,
-                                                       "background": False,
-                                                       "file_name": file_name
-                                                   })
-            plot_process.start()
-            return plot_process
-
-        if background:
-            return launch_in_background()
-
-        def make_figure():
-            hist = NeuralNet.load_hist_from_folder(nn_folder, file_name)
-            return NeuralNet.plot_training_history(hist)[0]
-
-        G = GFigure.make_periodically_refreshing_figure(
-            f_make_figure=make_figure, interval=interval)
-        if G is not None:
-            G.plot()
-            G.show()
+        plot_process = multiprocessing.Process(
+            target=NeuralNet._plot_live,
+            kwargs={
+                "nn_folder": nn_folder,
+                "interval": interval,
+                "file_name": file_name,
+                "in_background_process": True
+            })
+        # Daemonic, so that it is terminated when the parent process exits,
+        # e.g. when training is interrupted. Otherwise, the parent would wait
+        # for it at exit.
+        plot_process.daemon = True
+        plot_process.start()
+        return plot_process
 
     def set_diagnoser(self, diagnoser: Diagnoser | None):
         """
