@@ -368,3 +368,22 @@ def test_refreshing_figure_draws_decorations_on_their_subplot_once():
                 for ax in l_axes] == l_counts
     assert l_counts[1][0] == 0
     plt.close("all")
+
+
+def test_refreshing_figure_keeps_its_timer_alive():
+    """The timer of a periodically refreshing figure must survive a garbage
+    collection; otherwise the figure silently stops refreshing."""
+    import gc
+    import weakref
+
+    G = GFigure.make_periodically_refreshing_figure(
+        lambda: GFigure(yaxis=[1., 2.]))
+    G.plot()
+    timers = [
+        weakref.ref(obj) for obj in gc.get_objects()
+        if type(obj).__name__.startswith("Timer")
+    ]
+    assert timers
+    gc.collect()
+    assert any(ref() is not None for ref in timers)
+    plt.close("all")

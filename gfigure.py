@@ -1556,6 +1556,10 @@ class GFigure:
                 self._animation_has_started = True
                 timer = self.plt_fig.canvas.new_timer(
                     interval=self.animation_interval)
+                # Keep a reference to the timer. Otherwise, only the closure
+                # `update` refers to it, and the garbage collector frees both,
+                # which silently stops the animation.
+                self._animation_timer = timer
 
                 def update():
                     # This wrapper allows f_update to receive the timer to
