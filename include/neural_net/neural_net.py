@@ -320,6 +320,10 @@ class TrainingHistory():
         ]
 
 
+class MissingWeightsError(FileNotFoundError):
+    """Raised by `NeuralNet.initialize` when the network was created with
+    `require_existing_weights=True` and its weight file does not exist."""
+
 class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
     """
     Type arguments:
@@ -362,6 +366,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                  data_adapter: Union[None, DataAdapter] = None,
                  device_type: Union[None, str] = None,
                  num_workers: int = 0,
+                 require_existing_weights: bool = False,
                  **kwargs):
         """
         
@@ -382,6 +387,12 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             The options "input", "targets", and "both" can be selected only
             when the dataset comprises pairs of (input, targets). For other
             dataset forms, writing a custom Normalizer is required. 
+
+            `require_existing_weights`: if True, `initialize` raises a
+            `MissingWeightsError` when the weight file does not exist in
+            `nn_folder`, instead of logging a warning and keeping the random
+            weights. Use it when the network must have been trained before,
+            e.g. to evaluate it. It requires `nn_folder`.
 
         """
 
@@ -404,6 +415,10 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 "cuda" if torch.cuda.is_available() else
                 "mps" if torch.backends.mps.is_available() else "cpu")
         self.num_workers = num_workers
+        if require_existing_weights and nn_folder is None:
+            raise ValueError(
+                "`require_existing_weights` requires `nn_folder`.")
+        self.require_existing_weights = require_existing_weights
         gsim_logger.info(f"Using {self.device_type} device")
         if nn_folder is None:
             gsim_logger.warning("* " * 50)
@@ -442,6 +457,11 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 self.load_weights_from_path(self.weight_file_path)
                 gsim_logger.info(
                     f"Weights loaded from {self.weight_file_path}")
+            elif self.require_existing_weights:
+                raise MissingWeightsError(
+                    f"{os.path.abspath(self.weight_file_path)} does not exist, "
+                    "but the network was created with "
+                    "`require_existing_weights=True`.")
             else:
                 gsim_logger.warning(
                     f"Warning: {os.path.abspath(self.weight_file_path)} does not exist. The network weights will be initialized."

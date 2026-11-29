@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, IterableDataset
 
-from gsim.include.neural_net import NeuralNet, WeightedLoss
+from gsim.include.neural_net import MissingWeightsError, NeuralNet, WeightedLoss
 from gsim.include.neural_net.neural_net import TrainingHistory
 from gsim.include.neural_net.normalizers import DefaultNormalizer
 from gsim.include.utils.statistics import mean_and_ci_clt
@@ -422,8 +422,8 @@ def test_select_plot_steps_returns_all_when_under_cap():
 class _TrainableNet(NeuralNet):
     """Minimal single-layer trainable network for fit tests."""
 
-    def __init__(self, nn_folder=None):
-        super().__init__(nn_folder=nn_folder)
+    def __init__(self, nn_folder=None, **kwargs):
+        super().__init__(nn_folder=nn_folder, **kwargs)
         self.linear = nn.Linear(4, 1)
         self.initialize()
 
@@ -643,6 +643,31 @@ class TestConfidenceIntervalsInHistory:
         assert old_hist.l_val_loss_ci == []
         assert self._curves_with_band(
             NeuralNet.plot_training_history(old_hist)) == []
+
+
+class TestRequireExistingWeights:
+    """`require_existing_weights=True` makes `initialize` raise if the weight
+    file does not exist."""
+
+    def test_raises_if_the_weights_do_not_exist(self, tmp_path):
+        with pytest.raises(MissingWeightsError):
+            _TrainableNet(nn_folder=str(tmp_path),
+                          require_existing_weights=True)
+        # MissingWeightsError is a FileNotFoundError.
+        with pytest.raises(FileNotFoundError):
+            _TrainableNet(nn_folder=str(tmp_path),
+                          require_existing_weights=True)
+
+    def test_loads_the_weights_if_they_exist(self, tmp_path):
+        net = _TrainableNet(nn_folder=str(tmp_path))
+        net.save_weights_to_path(net.weight_file_path)
+        loaded = _TrainableNet(nn_folder=str(tmp_path),
+                               require_existing_weights=True)
+        assert torch.equal(loaded.linear.weight.cpu(), net.linear.weight.cpu())
+
+    def test_requires_nn_folder(self):
+        with pytest.raises(ValueError, match="nn_folder"):
+            _TrainableNet(require_existing_weights=True)
 
 
 class TestPlotTrainingHistory:
