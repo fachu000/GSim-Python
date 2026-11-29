@@ -841,7 +841,7 @@ class Subplot:
         if "ylabel" in kwargs:
             self.ylabel = kwargs["ylabel"]
         if "zlabel" in kwargs:
-            self.ylabel = kwargs["zlabel"]
+            self.zlabel = kwargs["zlabel"]
 
     def add_curve(self,
                   xaxis=[],

@@ -387,3 +387,10 @@ def test_refreshing_figure_keeps_its_timer_alive():
     gc.collect()
     assert any(ref() is not None for ref in timers)
     plt.close("all")
+
+
+def test_update_properties_sets_the_zlabel():
+    from gsim.gfigure import Subplot
+    subplot = Subplot(ylabel="y")
+    subplot.update_properties(zlabel="z")
+    assert subplot.zlabel == "z" and subplot.ylabel == "y"
