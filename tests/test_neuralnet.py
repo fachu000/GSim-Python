@@ -546,6 +546,29 @@ def test_evaluate_f_ci_sets_the_confidence_interval():
                      max_hci=0.1)
 
 
+class TestSaveHistIsAtomic:
+    """An interruption while the history is being saved leaves the previous
+    history file intact."""
+
+    def test_interrupted_save_keeps_previous_history(self, tmp_path,
+                                                      monkeypatch):
+        net = _TrainableNet(nn_folder=str(tmp_path))
+        hist = TrainingHistory()
+        hist.l_val_loss = [(0, 1.0)]
+        net.save_hist(hist)
+
+        def interrupted_dump(obj, f):
+            f.write(b"partial")
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(pickle, "dump", interrupted_dump)
+        with pytest.raises(KeyboardInterrupt):
+            net.save_hist(TrainingHistory())
+        monkeypatch.undo()
+
+        assert net.load_hist().l_val_loss == [(0, 1.0)]
+
+
 class TestArgumentTypes:
     """`fit` rejects arguments passed in the wrong order with a clear error."""
 

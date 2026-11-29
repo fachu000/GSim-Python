@@ -1442,8 +1442,13 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             # Prevent read/write conflicts, which can occur when we plot the
             # training history dynamically.
             with lock:
-                with open(self.hist_file_path, "wb") as f:
+                # Write to a temporary file and then rename it, so that an
+                # interruption while writing (e.g. Ctrl+C) cannot leave a
+                # truncated history file. The rename is atomic.
+                tmp_path = self.hist_file_path + ".tmp"
+                with open(tmp_path, "wb") as f:
                     pickle.dump(d_hist, f)
+                os.replace(tmp_path, self.hist_file_path)
 
     def load_hist(self) -> TrainingHistory:
         return self.load_hist_from_folder(self.nn_folder, self.hist_file_name)
