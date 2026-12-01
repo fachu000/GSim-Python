@@ -924,9 +924,11 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
 
         Returns a dict with key-values:
 
-        "loss": the result of averaging `f_loss` across `dataset`. If `f_loss`
-        returns `WeightedLoss` objects, this is the weighted mean of the loss
-        values; cf. `usage.md`, Sec. "Weighted loss values".
+        "loss": the result of averaging `f_loss` across `dataset`. By default
+        (`unnormalized=True`), the loss is unnormalized, i.e., computed on the
+        outputs and targets in their original units. If `f_loss` returns
+        `WeightedLoss` objects, this is the weighted mean of the loss values;
+        cf. `usage.md`, Sec. "Weighted loss values".
 
         "ci": tuple (lower, upper) with the bounds of the confidence interval
         (CI) for the loss, as returned by `f_ci`, or None if `f_ci` is None. The
