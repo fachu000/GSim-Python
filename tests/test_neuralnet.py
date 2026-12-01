@@ -668,6 +668,32 @@ class TestRequireExistingWeights:
     def test_requires_nn_folder(self):
         with pytest.raises(ValueError, match="nn_folder"):
             _TrainableNet(require_existing_weights=True)
+        with pytest.raises(ValueError, match="nn_folder"):
+            _TrainableNet(nn_folder=NeuralNet.IN_MEMORY,
+                          require_existing_weights=True)
+
+
+class TestInMemory:
+    """`nn_folder=NeuralNet.IN_MEMORY` behaves as `nn_folder=None` without
+    the warning."""
+
+    def test_no_folder_logs_a_warning(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="gsim"):
+            net = _TrainableNet()
+        assert net.nn_folder is None
+        assert "No folder has been specified" in caplog.text
+
+    def test_in_memory_logs_no_warning(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="gsim"):
+            net = _TrainableNet(nn_folder=NeuralNet.IN_MEMORY)
+        assert net.nn_folder is None
+        assert "No folder has been specified" not in caplog.text
+        net.fit(_TinyDataset(),
+                torch.optim.Adam(net.parameters(), lr=1e-2),
+                _mse,
+                num_epochs=1,
+                batch_size=5)
+        assert net.nn_folder is None
 
 
 class TestPlotTrainingHistory:

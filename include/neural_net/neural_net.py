@@ -324,6 +324,7 @@ class MissingWeightsError(FileNotFoundError):
     """Raised by `NeuralNet.initialize` when the network was created with
     `require_existing_weights=True` and its weight file does not exist."""
 
+
 class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
     """
     Type arguments:
@@ -358,6 +359,9 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
     # handled.
     DEFAULT_STOP_FILE_NAME = "STOP"
     STOP_FILE_DONE_SUFFIX = ".done"
+    # Value of `nn_folder` to specify that the network only lives in memory,
+    # i.e., it is not saved to disk.
+    IN_MEMORY = False
 
     def __init__(self,
                  *args,
@@ -376,7 +380,12 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             this folder. When training, if validation data is provided, the
             weights that minimize the validation loss are saved in this folder
             together with training metrics. If validation data is not provided,
-            the weights that minimize the training loss are saved.
+            the weights that minimize the training loss are saved. If None, the
+            network only exists in memory and a warning is logged, since
+            forgetting `nn_folder` would lose the trained weights. To keep the
+            network only in memory without the warning, pass
+            `NeuralNet.IN_MEMORY`. Note that `self.nn_folder` is None even when
+            `nn_folder is NeuralNet.IN_MEMORY`. 
         
             `normalizer`: can be
                 - None: no normalization
@@ -384,15 +393,15 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 - "targets": normalize only the targets
                 - "both": normalize both input and targets            
                 - an instance of Normalizer: use the provided normalizer
-            The options "input", "targets", and "both" can be selected only
-            when the dataset comprises pairs of (input, targets). For other
-            dataset forms, writing a custom Normalizer is required. 
+            The options "input", "targets", and "both" can be selected only when
+            the dataset comprises pairs of (input, targets). For other dataset
+            forms, writing a custom Normalizer is required. 
 
             `require_existing_weights`: if True, `initialize` raises a
             `MissingWeightsError` when the weight file does not exist in
             `nn_folder`, instead of logging a warning and keeping the random
-            weights. Use it when the network must have been trained before,
-            e.g. to evaluate it. It requires `nn_folder`.
+            weights. Use it when the network must have been trained before, e.g.
+            to evaluate it. It requires `nn_folder`.
 
         """
 
@@ -408,19 +417,26 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 raise ValueError("Invalid normalizer type.")
 
         super().__init__(*args, **kwargs)
+
+        # Computational parameters
         if device_type is not None:
             self.device_type = device_type
         else:
             self.device_type = (
                 "cuda" if torch.cuda.is_available() else
                 "mps" if torch.backends.mps.is_available() else "cpu")
+        gsim_logger.info(f"Using {self.device_type} device")
         self.num_workers = num_workers
+
+        # Folder initialization
+        in_memory_on_purpose = nn_folder is NeuralNet.IN_MEMORY
+        if in_memory_on_purpose:
+            nn_folder = None
         if require_existing_weights and nn_folder is None:
             raise ValueError(
                 "`require_existing_weights` requires `nn_folder`.")
         self.require_existing_weights = require_existing_weights
-        gsim_logger.info(f"Using {self.device_type} device")
-        if nn_folder is None:
+        if nn_folder is None and not in_memory_on_purpose:
             gsim_logger.warning("* " * 50)
             gsim_logger.warning(
                 "*   WARNING: No folder has been specified. The weights of the network will not be saved when training."
@@ -428,6 +444,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             gsim_logger.warning("* " * 50)
         self.nn_folder = nn_folder
 
+        # Normalizer initialization
         self.normalizer = set_normalizer_if_needed(normalizer)
         if self.normalizer is not None and hasattr(
                 self.normalizer, "folder") and self.normalizer.folder is None:
