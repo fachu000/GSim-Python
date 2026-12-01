@@ -1680,7 +1680,10 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             `num_steps_eval` (int | None): Number of steps between static metric
             evaluations. Here, "static" means that the network weights are the
             same across batches, i.e., there is no gradient noise. The
-            validation loss is an example of a static metric. 
+            validation loss is an example of a static metric. It is ignored
+            when no static metric is computed, i.e., without validation data,
+            `obtain_static_training_loss`, and `eval_unnormalized_losses` with
+            a normalizer.
 
             `num_steps_report_training_loss` (int | None): Every this many
             steps, the moving estimate of the training loss is printed. This
@@ -1854,7 +1857,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     range(len(dataset) - num_examples_val, len(dataset)))
             return dataset_train, dataset_val
 
-        def resolve_fit_schedule(checkpoint_criterion, val,
+        def resolve_fit_schedule(checkpoint_criterion, val, has_static_metrics,
                                  num_steps_per_epoch, num_steps_checkpoint,
                                  num_steps_eval,
                                  num_steps_report_training_loss):
@@ -1864,6 +1867,9 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             Returns (checkpoint_criterion, num_steps_checkpoint,
                      num_steps_eval, num_steps_report_training_loss).
             Any of the three `num_steps_` constants may remain None on exit.
+            `num_steps_eval` is None on exit if `has_static_metrics` is False,
+            i.e., when no static metric would be computed, so that the log does
+            not show empty evaluations.
             
             The main rule that this function needs to ensure is the following:
             
@@ -1974,6 +1980,11 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             else:
                 raise ValueError(
                     f"Invalid checkpoint_criterion: {checkpoint_criterion}")
+
+            if num_steps_eval is not None and not has_static_metrics:
+                gsim_logger.debug(
+                    "No static metric to evaluate: ignoring `num_steps_eval`.")
+                num_steps_eval = None
 
             return (checkpoint_criterion, num_steps_checkpoint, num_steps_eval,
                     num_steps_report_training_loss)
@@ -2337,10 +2348,13 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
         else:
             assert 0 <= training_loss_forgetting_factor < 1, "training_loss_forgetting_factor must be in [0, 1)."
 
+        has_static_metrics = (obtain_static_training_loss or val
+                              or (eval_unnormalized_losses
+                                  and self.normalizer is not None))
         (checkpoint_criterion, num_steps_checkpoint, num_steps_eval,
          num_steps_report_training_loss) = resolve_fit_schedule(
-             checkpoint_criterion, val, num_steps_per_epoch,
-             num_steps_checkpoint, num_steps_eval,
+             checkpoint_criterion, val, has_static_metrics,
+             num_steps_per_epoch, num_steps_checkpoint, num_steps_eval,
              num_steps_report_training_loss)
 
         # Fit the normalizer

@@ -711,6 +711,35 @@ class TestDeviceLog:
         assert l_levels == [logging.INFO, logging.DEBUG, logging.DEBUG]
 
 
+class TestNoStaticMetrics:
+    """`num_steps_eval` is ignored when there is no static metric to
+    evaluate."""
+
+    def test_no_empty_static_evaluations(self, caplog):
+        net = _TrainableNet(nn_folder=NeuralNet.IN_MEMORY)
+        with caplog.at_level(logging.INFO, logger="gsim"):
+            net.fit(_TinyDataset(),
+                    torch.optim.Adam(net.parameters(), lr=1e-2),
+                    _mse,
+                    num_epochs=4,
+                    batch_size=5,
+                    num_steps_eval=1)
+        assert "Evaluating static metrics" not in caplog.text
+
+    def test_static_training_loss_is_still_evaluated(self, caplog):
+        net = _TrainableNet(nn_folder=NeuralNet.IN_MEMORY)
+        with caplog.at_level(logging.INFO, logger="gsim"):
+            hist = net.fit(_TinyDataset(),
+                           torch.optim.Adam(net.parameters(), lr=1e-2),
+                           _mse,
+                           num_epochs=4,
+                           batch_size=5,
+                           num_steps_eval=1,
+                           obtain_static_training_loss=True)
+        assert "Evaluating static metrics" in caplog.text
+        assert len(hist.l_train_loss) > 0
+
+
 class TestPlotTrainingHistory:
     """Legends and optional learning-rate subplot of `plot_training_history`."""
 
