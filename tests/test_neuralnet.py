@@ -696,6 +696,21 @@ class TestInMemory:
         assert net.nn_folder is None
 
 
+class TestDeviceLog:
+    """The device type is logged at INFO level only the first time."""
+
+    def test_device_is_logged_once_at_info_level(self, caplog, monkeypatch):
+        monkeypatch.setattr(NeuralNet, "_s_logged_device_types", set())
+        with caplog.at_level(logging.DEBUG, logger="gsim"):
+            for _ in range(3):
+                _TrainableNet(nn_folder=NeuralNet.IN_MEMORY, device_type="cpu")
+        l_levels = [
+            r.levelno for r in caplog.records
+            if r.getMessage() == "Using cpu device"
+        ]
+        assert l_levels == [logging.INFO, logging.DEBUG, logging.DEBUG]
+
+
 class TestPlotTrainingHistory:
     """Legends and optional learning-rate subplot of `plot_training_history`."""
 

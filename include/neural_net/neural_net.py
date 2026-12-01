@@ -362,6 +362,9 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
     # Value of `nn_folder` to specify that the network only lives in memory,
     # i.e., it is not saved to disk.
     IN_MEMORY = False
+    # Device types already reported by `__init__` in this process; see
+    # `_log_device_type`.
+    _s_logged_device_types: set = set()
 
     def __init__(self,
                  *args,
@@ -425,7 +428,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             self.device_type = (
                 "cuda" if torch.cuda.is_available() else
                 "mps" if torch.backends.mps.is_available() else "cpu")
-        gsim_logger.info(f"Using {self.device_type} device")
+        self._log_device_type()
         self.num_workers = num_workers
 
         # Folder initialization
@@ -454,6 +457,17 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
 
         # Other initializations
         self._diagnoser: Union[None, Diagnoser] = None
+
+    def _log_device_type(self):
+        """Logs the device type, at INFO level the first time that a network
+        uses it in this process and at DEBUG level afterwards, so that creating
+        many networks does not flood the log."""
+        msg = f"Using {self.device_type} device"
+        if self.device_type in NeuralNet._s_logged_device_types:
+            gsim_logger.debug(msg)
+        else:
+            NeuralNet._s_logged_device_types.add(self.device_type)
+            gsim_logger.info(msg)
 
     def initialize(self):
         """
