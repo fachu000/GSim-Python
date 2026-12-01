@@ -8,6 +8,7 @@ from gsim import experiment_set as experiment_set_module
 
 class _ThrowawayExperimentSet(gsim.AbstractExperimentSet):
 
+    @staticmethod
     def experiment_hello(l_args):
         gsim.save_to_results_text_file('md', 'hello')
         return None
@@ -15,6 +16,7 @@ class _ThrowawayExperimentSet(gsim.AbstractExperimentSet):
 
 class _ThrowawayExperimentSetWithFileKey(gsim.AbstractExperimentSet):
 
+    @staticmethod
     def experiment_hello(l_args):
         gsim.save_to_results_text_file('csv', 'a,b', file_key='predictions')
         return None

@@ -33,6 +33,7 @@ torch.manual_seed(0)
 class ExperimentSet(gsim.AbstractExperimentSet):
 
     # Simple experiment where a neural network is trained and tested
+    @staticmethod
     def experiment_1001(l_args):
 
         class ExampleDataset(Dataset):
@@ -84,6 +85,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
                                          logy=True)
 
     # Simple experiment to illustrate learning rate scheduler usage
+    @staticmethod
     def experiment_1002(l_args):
 
         class ExampleDataset(Dataset):
@@ -146,6 +148,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
 
     # WIP: set the parameters and target function properly.
     # Experiment that illustrates how to use normalization with NeuralNet
+    @staticmethod
     def experiment_1003(l_args):
 
         class MyDataset(Dataset):
@@ -317,6 +320,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
 
     # Simple experiment where a neural network is trained to learn a 1D
     # function in multiple sessions. Demonstrates saving/loading.
+    @staticmethod
     def experiment_1004(l_args):
 
         class MyDataset(Dataset):
@@ -413,6 +417,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
 
     # Experiment demonstrating MultiFeatNormalizer with linear regression on
     # feature vectors
+    @staticmethod
     def experiment_1005(l_args):
         """
         This experiment creates a dataset with feature vectors where each
@@ -518,6 +523,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
     #   (b) Pre-computed extraction: call load_or_create_preprocessed_dataset()
     #       to materialise and cache the feature vectors on disk, then pass the
     #       cached dataset to fit().  Useful when adapt_input is expensive.
+    @staticmethod
     def experiment_1006(l_args):
 
         # ------------------------------------------------------------------
@@ -651,6 +657,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
 
     # Experiment to illustrate live plotting
     # WIP: improve the network or make the function simpler.
+    @staticmethod
     def experiment_1007(l_args):
 
         class MyDataset(Dataset):
@@ -742,6 +749,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
     #   - adapt_input   : synthesises pairs at training time, identity at inference
     #   - get_no_targets: returns False during training so collate_fn sees
     #                     (inputs, targets); returns True at inference
+    @staticmethod
     def experiment_1008(l_args):
 
         noise_std = 0.5
@@ -888,6 +896,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
     #   - val_split must be None (default); a separate dataset_val is provided.
     #   - static_max_num_loss_vals bounds each static-metric evaluation pass,
     #     because the training stream has no natural stopping point.
+    @staticmethod
     def experiment_1009(l_args):
         """Fit a small MLP to y = sin(2*pi*x) via an infinite data generator.
 
@@ -1005,6 +1014,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
     # `min_num_loss_vals_accumulate_grad`, so every optimizer step aggregates
     # enough batches to reach at least that many loss values. The training
     # history is plotted, including the number of loss values used at each step.
+    @staticmethod
     def experiment_1010(l_args):
 
         class LinearSystemDataset(Dataset):
@@ -1147,6 +1157,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
     # works even when the examples cannot be concatenated into a tensor) and it
     # lets the loss function obtain the size of each system directly from the
     # targets, so no side information needs to be passed through the batch.
+    @staticmethod
     def experiment_1011(l_args):
 
         class LinearSystemDataset(Dataset):
