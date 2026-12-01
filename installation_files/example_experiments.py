@@ -6,9 +6,11 @@ from gsim.gfigure import GFigure
 
 class ExperimentSet(gsim.AbstractExperimentSet):
 
+    @staticmethod
     def experiment_1001(l_args):
         print("This is an empty experiment.")
 
+    @staticmethod
     def experiment_1002(l_args):
         """The full potential of GSim is exploited by returning GFigures
         rather than directly plotting them. GFigures are stored and
@@ -37,6 +39,7 @@ class ExperimentSet(gsim.AbstractExperimentSet):
 
         return G
 
+    @staticmethod
     def experiment_1003(l_args):
         """ 
         In some occasions, it may be useful to access a GFigure created by a

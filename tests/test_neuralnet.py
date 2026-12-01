@@ -1,3 +1,4 @@
+import functools
 import logging
 import os
 import pickle
@@ -8,10 +9,10 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, IterableDataset
 
-from gsim.include.neural_net import NeuralNet, WeightedLoss
+from gsim.include.neural_net import MissingWeightsError, NeuralNet, WeightedLoss
 from gsim.include.neural_net.neural_net import TrainingHistory
 from gsim.include.neural_net.normalizers import DefaultNormalizer
-from gsim.include.utils.statistics import mean_and_ci
+from gsim.include.utils.statistics import mean_and_ci_clt
 
 
 # Helper network definitions (defined at module level to be picklable)
@@ -421,8 +422,8 @@ def test_select_plot_steps_returns_all_when_under_cap():
 class _TrainableNet(NeuralNet):
     """Minimal single-layer trainable network for fit tests."""
 
-    def __init__(self, nn_folder=None):
-        super().__init__(nn_folder=nn_folder)
+    def __init__(self, nn_folder=None, **kwargs):
+        super().__init__(nn_folder=nn_folder, **kwargs)
         self.linear = nn.Linear(4, 1)
         self.initialize()
 
@@ -456,6 +457,320 @@ class _IterableDataset(IterableDataset):
 def _mse(output, target):
     """Per-example MSE: shape (batch_size,)."""
     return ((output - target)**2).squeeze(-1)
+
+
+def test_fit_works_when_gradients_are_disabled():
+    """`fit` must train even if called with gradients disabled, e.g. from the
+    `forward` of another network invoked by `predict`."""
+    net = _TrainableNet()
+    t_weights_before = net.linear.weight.detach().clone()
+    with torch.no_grad():
+        net.fit(_TinyDataset(),
+                torch.optim.Adam(net.parameters(), lr=1e-2),
+                _mse,
+                num_steps=4,
+                batch_size=5,
+                restore_best_checkpoint=False)
+    assert not torch.equal(t_weights_before, net.linear.weight)
+
+
+class _TrainableNetWithNormalizer(NeuralNet):
+    """Like _TrainableNet, but with a normalizer."""
+
+    def __init__(self):
+        super().__init__(normalizer=DefaultNormalizer(mode="both"))
+        self.linear = nn.Linear(4, 1)
+        self.initialize()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x)
+
+
+@pytest.mark.parametrize("net_class",
+                         [_TrainableNet, _TrainableNetWithNormalizer])
+def test_fit_accepts_a_list_of_examples(net_class):
+    """`fit` must accept a list of (input, target) pairs as `dataset` and
+    `dataset_val`, also when the normalizer is fitted on it."""
+    dataset = _TinyDataset()
+    l_examples = [dataset[ind] for ind in range(len(dataset))]
+    net = net_class()
+    t_weights_before = net.linear.weight.detach().clone()
+    net.fit(l_examples,
+            torch.optim.Adam(net.parameters(), lr=1e-2),
+            _mse,
+            dataset_val=l_examples[:10],
+            num_steps=4,
+            batch_size=5,
+            restore_best_checkpoint=False)
+    assert not torch.equal(t_weights_before, net.linear.weight)
+
+
+def test_evaluate_f_ci_sets_the_confidence_interval():
+    """`f_ci` sets how the CI is computed; None disables it."""
+    net = _TrainableNet()
+    d_95 = net.evaluate(_TinyDataset(), batch_size=5, f_loss=_mse)
+    lower, upper = d_95["ci"]
+    assert lower < d_95["loss"] < upper
+    assert d_95["hci"] == pytest.approx((upper - lower) / 2)
+
+    # A higher confidence level gives a wider CI.
+    d_99 = net.evaluate(_TinyDataset(),
+                        batch_size=5,
+                        f_loss=_mse,
+                        f_ci=functools.partial(mean_and_ci_clt, alpha=0.01))
+    assert d_99["loss"] == pytest.approx(d_95["loss"])
+    assert d_99["hci"] > d_95["hci"]
+
+    # An asymmetric CI is returned as is.
+    def f_ci_asymmetric(values, weights):
+        mean = float(np.average(values, weights=weights))
+        return mean, (mean - 1.0, mean + 3.0)
+
+    d_asym = net.evaluate(_TinyDataset(),
+                          batch_size=5,
+                          f_loss=_mse,
+                          f_ci=f_ci_asymmetric)
+    assert d_asym["ci"] == pytest.approx(
+        (d_95["loss"] - 1.0, d_95["loss"] + 3.0))
+    assert d_asym["hci"] == pytest.approx(2.0)
+
+    # No CI.
+    d_none = net.evaluate(_TinyDataset(), batch_size=5, f_loss=_mse, f_ci=None)
+    assert d_none["loss"] == pytest.approx(d_95["loss"])
+    assert d_none["ci"] is None and d_none["hci"] is None
+    with pytest.raises(ValueError):
+        net.evaluate(_TinyDataset(),
+                     batch_size=5,
+                     f_loss=_mse,
+                     f_ci=None,
+                     max_hci=0.1)
+
+
+class TestSaveHistIsAtomic:
+    """An interruption while the history is being saved leaves the previous
+    history file intact."""
+
+    def test_interrupted_save_keeps_previous_history(self, tmp_path,
+                                                     monkeypatch):
+        net = _TrainableNet(nn_folder=str(tmp_path))
+        hist = TrainingHistory()
+        hist.l_val_loss = [(0, 1.0)]
+        net.save_hist(hist)
+
+        def interrupted_dump(obj, f):
+            f.write(b"partial")
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(pickle, "dump", interrupted_dump)
+        with pytest.raises(KeyboardInterrupt):
+            net.save_hist(TrainingHistory())
+        monkeypatch.undo()
+
+        assert net.load_hist().l_val_loss == [(0, 1.0)]
+
+
+class TestArgumentTypes:
+    """`fit` rejects arguments passed in the wrong order with a clear error."""
+
+    def test_loss_passed_as_optimizer(self):
+        net = _TrainableNet()
+        optimizer = torch.optim.Adam(net.parameters(), lr=1e-2)
+        with pytest.raises(TypeError, match="torch.optim.Optimizer"):
+            net.fit(_TinyDataset(), _mse, optimizer, num_steps=1)
+
+    def test_non_callable_loss(self):
+        net = _TrainableNet()
+        optimizer = torch.optim.Adam(net.parameters(), lr=1e-2)
+        with pytest.raises(TypeError, match="f_loss"):
+            net.fit(_TinyDataset(), optimizer, 3, num_steps=1)
+
+
+class TestConfidenceIntervalsInHistory:
+    """`fit` stores the CIs of the static loss evaluations in the history, and
+    `plot_training_history` plots them as bands."""
+
+    def _fit(self, **kwargs):
+        net = _TrainableNet()
+        return net.fit(_TinyDataset(),
+                       torch.optim.Adam(net.parameters(), lr=1e-2),
+                       _mse,
+                       dataset_val=_TinyDataset(size=10, seed=1),
+                       num_steps=8,
+                       batch_size=5,
+                       num_steps_eval=4,
+                       obtain_static_training_loss=True,
+                       restore_best_checkpoint=False,
+                       **kwargs)
+
+    @staticmethod
+    def _curves_with_band(l_G):
+        return [
+            curve for G in l_G for subplot in G.l_subplots
+            if subplot is not None for curve in subplot.l_curves
+            if getattr(curve, "ylower", None) is not None
+            and len(curve.ylower) > 0
+        ]
+
+    def test_fit_stores_the_cis(self):
+        hist = self._fit()
+        for key in ["l_train_loss", "l_val_loss"]:
+            lt_vals = getattr(hist, key)
+            lt_cis = getattr(hist, key + "_ci")
+            assert [t[0] for t in lt_cis] == [t[0] for t in lt_vals]
+            for (_, val), (_, lower, upper) in zip(lt_vals, lt_cis):
+                assert lower < val < upper
+        assert len(
+            self._curves_with_band(NeuralNet.plot_training_history(hist))) > 0
+
+    def test_no_cis_without_f_ci(self):
+        hist = self._fit(f_ci=None)
+        assert len(hist.l_val_loss) > 0
+        assert hist.l_train_loss_ci == [] and hist.l_val_loss_ci == []
+        assert self._curves_with_band(
+            NeuralNet.plot_training_history(hist)) == []
+
+    def test_histories_without_cis_still_load_and_plot(self):
+        hist = self._fit()
+        state = dict(hist.__dict__)
+        for key in [
+                "l_train_loss_ci", "l_val_loss_ci",
+                "l_unnormalized_train_loss_ci", "l_unnormalized_val_loss_ci"
+        ]:
+            del state[key]
+        old_hist = TrainingHistory.__new__(TrainingHistory)
+        old_hist.__setstate__(state)
+        old_hist = pickle.loads(pickle.dumps(old_hist))
+        assert old_hist.l_val_loss_ci == []
+        assert self._curves_with_band(
+            NeuralNet.plot_training_history(old_hist)) == []
+
+
+class TestRequireExistingWeights:
+    """`require_existing_weights=True` makes `initialize` raise if the weight
+    file does not exist."""
+
+    def test_raises_if_the_weights_do_not_exist(self, tmp_path):
+        with pytest.raises(MissingWeightsError):
+            _TrainableNet(nn_folder=str(tmp_path),
+                          require_existing_weights=True)
+        # MissingWeightsError is a FileNotFoundError.
+        with pytest.raises(FileNotFoundError):
+            _TrainableNet(nn_folder=str(tmp_path),
+                          require_existing_weights=True)
+
+    def test_loads_the_weights_if_they_exist(self, tmp_path):
+        net = _TrainableNet(nn_folder=str(tmp_path))
+        net.save_weights_to_path(net.weight_file_path)
+        loaded = _TrainableNet(nn_folder=str(tmp_path),
+                               require_existing_weights=True)
+        assert torch.equal(loaded.linear.weight.cpu(), net.linear.weight.cpu())
+
+    def test_requires_nn_folder(self):
+        with pytest.raises(ValueError, match="nn_folder"):
+            _TrainableNet(require_existing_weights=True)
+        with pytest.raises(ValueError, match="nn_folder"):
+            _TrainableNet(nn_folder=NeuralNet.IN_MEMORY,
+                          require_existing_weights=True)
+
+
+class TestInMemory:
+    """`nn_folder=NeuralNet.IN_MEMORY` behaves as `nn_folder=None` without
+    the warning."""
+
+    def test_no_folder_logs_a_warning(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="gsim"):
+            net = _TrainableNet()
+        assert net.nn_folder is None
+        assert "No folder has been specified" in caplog.text
+
+    def test_in_memory_logs_no_warning(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="gsim"):
+            net = _TrainableNet(nn_folder=NeuralNet.IN_MEMORY)
+        assert net.nn_folder is None
+        assert "No folder has been specified" not in caplog.text
+        net.fit(_TinyDataset(),
+                torch.optim.Adam(net.parameters(), lr=1e-2),
+                _mse,
+                num_epochs=1,
+                batch_size=5)
+        assert net.nn_folder is None
+
+
+class TestDeviceLog:
+    """The device type is logged at INFO level only the first time."""
+
+    def test_device_is_logged_once_at_info_level(self, caplog, monkeypatch):
+        monkeypatch.setattr(NeuralNet, "_s_logged_device_types", set())
+        with caplog.at_level(logging.DEBUG, logger="gsim"):
+            for _ in range(3):
+                _TrainableNet(nn_folder=NeuralNet.IN_MEMORY, device_type="cpu")
+        l_levels = [
+            r.levelno for r in caplog.records
+            if r.getMessage() == "Using cpu device"
+        ]
+        assert l_levels == [logging.INFO, logging.DEBUG, logging.DEBUG]
+
+
+class TestNoStaticMetrics:
+    """`num_steps_eval` is ignored when there is no static metric to
+    evaluate."""
+
+    def test_no_empty_static_evaluations(self, caplog):
+        net = _TrainableNet(nn_folder=NeuralNet.IN_MEMORY)
+        with caplog.at_level(logging.INFO, logger="gsim"):
+            net.fit(_TinyDataset(),
+                    torch.optim.Adam(net.parameters(), lr=1e-2),
+                    _mse,
+                    num_epochs=4,
+                    batch_size=5,
+                    num_steps_eval=1)
+        assert "Evaluating static metrics" not in caplog.text
+
+    def test_static_training_loss_is_still_evaluated(self, caplog):
+        net = _TrainableNet(nn_folder=NeuralNet.IN_MEMORY)
+        with caplog.at_level(logging.INFO, logger="gsim"):
+            hist = net.fit(_TinyDataset(),
+                           torch.optim.Adam(net.parameters(), lr=1e-2),
+                           _mse,
+                           num_epochs=4,
+                           batch_size=5,
+                           num_steps_eval=1,
+                           obtain_static_training_loss=True)
+        assert "Evaluating static metrics" in caplog.text
+        assert len(hist.l_train_loss) > 0
+
+
+class TestPlotTrainingHistory:
+    """Legends and optional learning-rate subplot of `plot_training_history`."""
+
+    def _hist(self):
+        net = _TrainableNet()
+        return net.fit(_TinyDataset(),
+                       torch.optim.Adam(net.parameters(), lr=1e-2),
+                       _mse,
+                       dataset_val=_TinyDataset(size=10, seed=1),
+                       num_steps=8,
+                       batch_size=5,
+                       num_steps_eval=4,
+                       obtain_static_training_loss=True,
+                       restore_best_checkpoint=False)
+
+    def test_legends_are_readable(self):
+        G = NeuralNet.plot_training_history(self._hist())[0]
+        l_legends = [c.legend_str for c in G.l_subplots[0].l_curves]
+        assert "Validation loss" in l_legends
+        assert "Training loss" in l_legends
+        assert not any(legend.startswith("l_") for legend in l_legends)
+
+    def test_plot_lr(self):
+        hist = self._hist()
+        l_ylabels = [
+            s.ylabel
+            for s in NeuralNet.plot_training_history(hist)[0].l_subplots
+        ]
+        assert "Learning rate" in l_ylabels
+        G = NeuralNet.plot_training_history(hist, plot_lr=False)[0]
+        assert [s.ylabel for s in G.l_subplots] == ["Loss"]
 
 
 class TestFitStepIntervals:
@@ -1172,24 +1487,6 @@ class TestLossShapeValidation:
             net.evaluate(_TinyDataset(), batch_size=5, f_loss=f_loss_scalar)
 
 
-def test_mean_and_ci_unit_weights_matches_unweighted():
-    """mean_and_ci with unit weights must reduce exactly to the unweighted
-    case."""
-    l_vals = [1.0, 2.0, 3.0, 10.0]
-    mean_unweighted, hci_unweighted = mean_and_ci(l_vals)
-    mean_weighted, hci_weighted = mean_and_ci(l_vals, weights=[1.0] * 4)
-    assert np.isclose(mean_unweighted, mean_weighted)
-    assert np.isclose(hci_unweighted, hci_weighted)
-
-
-def test_mean_and_ci_weighted_mean():
-    l_vals = [1.0, 2.0, 3.0, 4.0]
-    l_weights = [1.0, 1.0, 1.0, 7.0]
-    mean, hci = mean_and_ci(l_vals, weights=l_weights)
-    assert np.isclose(mean, 3.4)
-    assert np.isfinite(hci)
-
-
 # Tests for import_parameters ##################################################
 
 
@@ -1524,8 +1821,8 @@ class TestCheckpointAtStepZero:
         # weights.pth holds the weights that the step-0 evaluation measured.
         saved = _TrainableNet(nn_folder=str(tmp_path))
         _, dataset_val = self._make_datasets()
-        with torch.no_grad():
-            val_loss = _mse(saved(dataset_val.x), dataset_val.y).mean()
+        m_pred = saved.predict(dataset_val.x, output_class=torch.Tensor)
+        val_loss = _mse(m_pred, dataset_val.y).mean()
         assert np.isclose(val_loss.item(), hist.l_val_loss[0][1], rtol=1e-5)
 
         # The moving estimate is still not reported at step 0.

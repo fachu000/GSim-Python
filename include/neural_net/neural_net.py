@@ -5,11 +5,12 @@ import logging
 import os
 import pickle
 import shutil
+import signal
 import multiprocessing
 import warnings
 from filelock import FileLock
 from abc import ABC, abstractmethod
-from collections.abc import Sized
+from collections.abc import Sequence, Sized
 from typing import Any, Callable, Generic, List, Tuple, TypeVar, Union
 
 import numpy as np
@@ -20,7 +21,7 @@ from torch.utils.data import (DataLoader, Dataset, Subset, default_collate,
 from torch.optim.lr_scheduler import _LRScheduler, LRScheduler
 from tqdm import tqdm
 
-from ...include.utils.statistics import mean_and_ci
+from ...include.utils.statistics import mean_and_ci_clt
 
 from .datasets import (AdaptedDataset, AdaptedIterableDataset,
                        AdaptedSizedDataset, make_adapted_dataset)
@@ -33,7 +34,7 @@ def _seed_worker(worker_id):
     np.random.seed(seed)
 
 
-from .defs import InputType, OutputType, TargetType, LossFunType, WeightedLoss
+from .defs import CIFunType, InputType, OutputType, TargetType, LossFunType, WeightedLoss
 from ...gfigure import Subplot
 
 try:
@@ -187,6 +188,15 @@ class TrainingHistory():
         self.l_unnormalized_train_loss = []
         self.l_unnormalized_val_loss = []
 
+        # Confidence intervals (CIs) of the losses above, as lists of
+        # (ind_step, lower, upper). An entry is added only when the CI is
+        # computed (i.e., `f_ci` is not None in `fit`), so these lists may be
+        # shorter than the lists above or empty.
+        self.l_train_loss_ci = []
+        self.l_val_loss_ci = []
+        self.l_unnormalized_train_loss_ci = []
+        self.l_unnormalized_val_loss_ci = []
+
         # Forgetting factor used to compute the moving estimate of the training
         # loss. Set by `fit`. The moving estimate is recomputed on demand from
         # `l_train_loss_per_step` via `TrainingHistory.compute_train_loss_me`.
@@ -207,6 +217,12 @@ class TrainingHistory():
                 and "l_batch_length_per_step" in state):
             state["l_num_loss_vals_per_step"] = state.pop(
                 "l_batch_length_per_step")
+        # Histories pickled before the CIs were stored have no CI lists.
+        for key in [
+                "l_train_loss_ci", "l_val_loss_ci",
+                "l_unnormalized_train_loss_ci", "l_unnormalized_val_loss_ci"
+        ]:
+            state.setdefault(key, [])
         self.__dict__.update(state)
 
     @property
@@ -304,6 +320,11 @@ class TrainingHistory():
         ]
 
 
+class MissingWeightsError(FileNotFoundError):
+    """Raised by `NeuralNet.initialize` when the network was created with
+    `require_existing_weights=True` and its weight file does not exist."""
+
+
 class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
     """
     Type arguments:
@@ -338,6 +359,12 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
     # handled.
     DEFAULT_STOP_FILE_NAME = "STOP"
     STOP_FILE_DONE_SUFFIX = ".done"
+    # Value of `nn_folder` to specify that the network only lives in memory,
+    # i.e., it is not saved to disk.
+    IN_MEMORY = False
+    # Device types already reported by `__init__` in this process; see
+    # `_log_device_type`.
+    _s_logged_device_types: set = set()
 
     def __init__(self,
                  *args,
@@ -346,6 +373,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                  data_adapter: Union[None, DataAdapter] = None,
                  device_type: Union[None, str] = None,
                  num_workers: int = 0,
+                 require_existing_weights: bool = False,
                  **kwargs):
         """
         
@@ -355,7 +383,12 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             this folder. When training, if validation data is provided, the
             weights that minimize the validation loss are saved in this folder
             together with training metrics. If validation data is not provided,
-            the weights that minimize the training loss are saved.
+            the weights that minimize the training loss are saved. If None, the
+            network only exists in memory and a warning is logged, since
+            forgetting `nn_folder` would lose the trained weights. To keep the
+            network only in memory without the warning, pass
+            `NeuralNet.IN_MEMORY`. Note that `self.nn_folder` is None even when
+            `nn_folder is NeuralNet.IN_MEMORY`. 
         
             `normalizer`: can be
                 - None: no normalization
@@ -363,9 +396,15 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 - "targets": normalize only the targets
                 - "both": normalize both input and targets            
                 - an instance of Normalizer: use the provided normalizer
-            The options "input", "targets", and "both" can be selected only
-            when the dataset comprises pairs of (input, targets). For other
-            dataset forms, writing a custom Normalizer is required. 
+            The options "input", "targets", and "both" can be selected only when
+            the dataset comprises pairs of (input, targets). For other dataset
+            forms, writing a custom Normalizer is required. 
+
+            `require_existing_weights`: if True, `initialize` raises a
+            `MissingWeightsError` when the weight file does not exist in
+            `nn_folder`, instead of logging a warning and keeping the random
+            weights. Use it when the network must have been trained before, e.g.
+            to evaluate it. It requires `nn_folder`.
 
         """
 
@@ -381,15 +420,26 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 raise ValueError("Invalid normalizer type.")
 
         super().__init__(*args, **kwargs)
+
+        # Computational parameters
         if device_type is not None:
             self.device_type = device_type
         else:
             self.device_type = (
                 "cuda" if torch.cuda.is_available() else
                 "mps" if torch.backends.mps.is_available() else "cpu")
+        self._log_device_type()
         self.num_workers = num_workers
-        gsim_logger.info(f"Using {self.device_type} device")
-        if nn_folder is None:
+
+        # Folder initialization
+        in_memory_on_purpose = nn_folder is NeuralNet.IN_MEMORY
+        if in_memory_on_purpose:
+            nn_folder = None
+        if require_existing_weights and nn_folder is None:
+            raise ValueError(
+                "`require_existing_weights` requires `nn_folder`.")
+        self.require_existing_weights = require_existing_weights
+        if nn_folder is None and not in_memory_on_purpose:
             gsim_logger.warning("* " * 50)
             gsim_logger.warning(
                 "*   WARNING: No folder has been specified. The weights of the network will not be saved when training."
@@ -397,6 +447,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             gsim_logger.warning("* " * 50)
         self.nn_folder = nn_folder
 
+        # Normalizer initialization
         self.normalizer = set_normalizer_if_needed(normalizer)
         if self.normalizer is not None and hasattr(
                 self.normalizer, "folder") and self.normalizer.folder is None:
@@ -406,6 +457,17 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
 
         # Other initializations
         self._diagnoser: Union[None, Diagnoser] = None
+
+    def _log_device_type(self):
+        """Logs the device type, at INFO level the first time that a network
+        uses it in this process and at DEBUG level afterwards, so that creating
+        many networks does not flood the log."""
+        msg = f"Using {self.device_type} device"
+        if self.device_type in NeuralNet._s_logged_device_types:
+            gsim_logger.debug(msg)
+        else:
+            NeuralNet._s_logged_device_types.add(self.device_type)
+            gsim_logger.info(msg)
 
     def initialize(self):
         """
@@ -426,6 +488,11 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 self.load_weights_from_path(self.weight_file_path)
                 gsim_logger.info(
                     f"Weights loaded from {self.weight_file_path}")
+            elif self.require_existing_weights:
+                raise MissingWeightsError(
+                    f"{os.path.abspath(self.weight_file_path)} does not exist, "
+                    "but the network was created with "
+                    "`require_existing_weights=True`.")
             else:
                 gsim_logger.warning(
                     f"Warning: {os.path.abspath(self.weight_file_path)} does not exist. The network weights will be initialized."
@@ -715,35 +782,54 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
         f_loss: LossFunType,
         max_hci=None,
         max_num_loss_vals=None,
-        alpha: float = 0.05,
+        f_ci: CIFunType | None = mean_and_ci_clt,
     ):
         """
-        Averages f_loss across the dataset. If `f_loss` returns `WeightedLoss`
-        objects, the weighted mean of the loss values is computed instead of the
-        plain mean; cf. `usage.md`, Sec. "Weighted loss values".
+        Averages the loss values that `f_loss` produces on the batches of
+        `dataloader` and computes a confidence interval (CI) for their mean. The
+        network weights are not changed.
 
         Args:
 
-            `f_loss`: LossFunType
+            `dataloader`: provides the batches. If its dataset has no length,
+            `max_hci` or `max_num_loss_vals` must be provided.
 
-            `max_hci`: if not None, the computation stops when the half-width of
-            the confidence interval (CI) is below this threshold.
+            `f_loss` (LossFunType): loss function, passed to `_get_loss`. If it
+            returns `WeightedLoss` objects, the weighted mean of the loss values
+            is computed instead of the plain mean; cf. `usage.md`, Sec.
+            "Weighted loss values".
 
-            `max_num_loss_vals`: if not None, the computation stops after this
-            many loss values (i.e., entries of the vector returned by
-            `_get_loss`) have been processed. If None and the dataset has a
-            length, the whole dataset is processed once. If both
-            `max_num_loss_vals` and `max_hci` are None and the dataset has no
-            length, a ValueError is raised.
+            `max_hci` (float | None): if not None, the evaluation stops as soon
+            as half the width of the CI is below this threshold. Requires
+            `f_ci`.
 
-            `alpha`: significance level for the CI (e.g. 0.05 for 95% CI)
+            `max_num_loss_vals` (int | None): if not None, the evaluation stops
+            after this many loss values (i.e., entries of the vector returned by
+            `_get_loss`) have been processed.
+
+            `f_ci` (CIFunType | None): function that computes the CI (see
+            `CIFunType` in `defs.py` for its signature). The default is
+            `mean_and_ci_clt`; see its docstring for the method and its
+            assumptions. If None, no CI is computed.
+
+        If neither `max_hci` nor `max_num_loss_vals` stops the evaluation, the
+        whole dataset is processed once (which requires a dataset with length).
+
+        If the loss values are not independent but dependent only within known
+        groups (e.g. the loss values of one example), this method can be
+        overridden to compute the CI with resampling over groups.
 
         Returns:
+
             `metric`: the estimated value of the metric.
 
-            `hci`: half-width of the confidence interval (CI) for the metric.
-
+            `ci`: tuple (lower, upper) with the bounds of the CI for the metric,
+            or None if `f_ci` is None. The bounds are NaN if fewer than 2 loss
+            values are available.
         """
+        if max_hci is not None and f_ci is None:
+            raise ValueError("`max_hci` requires `f_ci`.")
+
         dataset = dataloader.dataset
         if (max_num_loss_vals is None and max_hci is None
                 and not isinstance(dataset, Sized)):
@@ -756,6 +842,11 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
         # (the loop below stops on StopIteration). No count limit is imposed in
         # that case, so it works regardless of how many loss values each example
         # produces.
+        def compute_mean_and_ci(l_loss_vals, l_weights):
+            if f_ci is None:
+                return float(np.average(l_loss_vals, weights=l_weights)), None
+            return f_ci(l_loss_vals, l_weights)
+
         l_loss_vals = []
         l_weights = []
         num_batches = 0
@@ -779,28 +870,27 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             l_weights += v_weights.cpu().numpy().tolist()
 
             if max_hci is not None and len(l_loss_vals) >= 2:
-                mean, hci = mean_and_ci(l_loss_vals,
-                                        alpha=alpha,
-                                        weights=l_weights)
-                if hci <= max_hci:
+                mean, ci = compute_mean_and_ci(l_loss_vals, l_weights)
+                # Not None: `max_hci` requires `f_ci` (checked above).
+                assert ci is not None
+                if (ci[1] - ci[0]) / 2 <= max_hci:
                     gsim_logger.info(
                         f"    Target accuracy reached during metric evaluation after {num_batches} batches (used {len(l_loss_vals)} loss values)."
                     )
-                    return mean, hci
+                    return mean, ci
 
+        nan_ci = None if f_ci is None else (np.nan, np.nan)
         if len(l_loss_vals) == 0:
-            return np.nan, np.nan
+            return np.nan, nan_ci
         elif len(l_loss_vals) == 1:
-            return l_loss_vals[0], np.nan
+            return l_loss_vals[0], nan_ci
         else:
-            mean, hci = mean_and_ci(l_loss_vals,
-                                    alpha=alpha,
-                                    weights=l_weights)
+            mean, ci = compute_mean_and_ci(l_loss_vals, l_weights)
             if max_hci is not None:
                 gsim_logger.info(
                     f"    Target accuracy not reached during metric evaluation (used {num_batches} batches, {len(l_loss_vals)} loss values)."
                 )
-            return mean, hci
+            return mean, ci
 
     def evaluate(self,
                  dataset,
@@ -809,7 +899,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                  no_targets=False,
                  unnormalized=True,
                  max_hci=None,
-                 max_num_loss_vals=None):
+                 max_num_loss_vals=None,
+                 f_ci: CIFunType | None = mean_and_ci_clt):
         """
         Args:
 
@@ -826,13 +917,27 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             whole dataset is processed once. For datasets without a length,
             either `max_num_loss_vals` or `max_hci` must be provided.
 
+            `f_ci` (CIFunType | None): function that computes the confidence
+            interval (CI) of the loss (see `CIFunType` in `defs.py` for its
+            signature). The default is `mean_and_ci_clt`; see its docstring
+            for the method and its assumptions. If None, no CI is computed.
+
         Returns a dict with key-values:
 
-        "loss": the result of averaging `f_loss` across `dataset`. If `f_loss`
-        returns `WeightedLoss` objects, this is the weighted mean of the loss
-        values; cf. `usage.md`, Sec. "Weighted loss values".
+        "loss": the result of averaging `f_loss` across `dataset`. By default
+        (`unnormalized=True`), the loss is unnormalized, i.e., computed on the
+        outputs and targets in their original units. If `f_loss` returns
+        `WeightedLoss` objects, this is the weighted mean of the loss values;
+        cf. `usage.md`, Sec. "Weighted loss values".
 
-        "hci": half-width of the confidence interval (CI) for the loss.
+        "ci": tuple (lower, upper) with the bounds of the confidence interval
+        (CI) for the loss, as returned by `f_ci`, or None if `f_ci` is None. The
+        default CI assumes that the loss values are i.i.d., e.g. that the
+        examples of `dataset` are drawn independently and each one produces a
+        single loss value; otherwise, it is only approximate.
+
+        "hci": half of the width of the CI, i.e. its half-width if it is
+        symmetric, or None if `f_ci` is None.
         """
         self._assert_initialized()
 
@@ -847,12 +952,14 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                                            batch_size,
                                            no_targets=no_targets)
         self.eval()
-        loss, hci = self._eval_static_metric(
+        loss, ci = self._eval_static_metric(
             dataloader,
             f_loss=f_loss,
             max_hci=max_hci,
-            max_num_loss_vals=max_num_loss_vals)
-        return {"loss": loss, "hci": hci}
+            max_num_loss_vals=max_num_loss_vals,
+            f_ci=f_ci)
+        hci = None if ci is None else (ci[1] - ci[0]) / 2
+        return {"loss": loss, "ci": ci, "hci": hci}
 
     class NeuralNetDataset(Dataset):
 
@@ -1250,7 +1357,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
               `self.nn_folder`.
         """
 
-        # Run all checks first, before any file is changed. 
+        # Run all checks first, before any file is changed.
 
         if self.nn_folder is None:
             raise ValueError("Cannot import parameters: `nn_folder` is None.")
@@ -1288,8 +1395,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             if os.path.exists(src_normalizer_file):
                 is_in_nn_folder = os.path.abspath(
                     normalizer.folder) == os.path.abspath(self.nn_folder)
-                if not is_in_nn_folder and os.path.exists(
-                        dst_normalizer_file):
+                if not is_in_nn_folder and os.path.exists(dst_normalizer_file):
                     raise ValueError(
                         f"The normalizer stores its parameters in "
                         f"{dst_normalizer_file}, outside {self.nn_folder}. "
@@ -1297,7 +1403,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                         "shared with other networks. To prevent data loss, "
                         "import_parameters does not overwrite normalizer files in these "
                         f" cases. If this is intentional, delete {dst_normalizer_file} "
-                         " and try again.")
+                        " and try again.")
                 b_import_normalizer = True
             elif os.path.exists(dst_normalizer_file):
                 gsim_logger.warning(
@@ -1389,8 +1495,13 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             # Prevent read/write conflicts, which can occur when we plot the
             # training history dynamically.
             with lock:
-                with open(self.hist_file_path, "wb") as f:
+                # Write to a temporary file and then rename it, so that an
+                # interruption while writing (e.g. Ctrl+C) cannot leave a
+                # truncated history file. The rename is atomic.
+                tmp_path = self.hist_file_path + ".tmp"
+                with open(tmp_path, "wb") as f:
                     pickle.dump(d_hist, f)
+                os.replace(tmp_path, self.hist_file_path)
 
     def load_hist(self) -> TrainingHistory:
         return self.load_hist_from_folder(self.nn_folder, self.hist_file_name)
@@ -1423,15 +1534,19 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             hist = TrainingHistory()
         return hist
 
+    # Gradients are enabled so that `fit` also works when called in a context
+    # where they are disabled, e.g. from the `forward` of another network
+    # invoked by `predict` (as when a metanetwork fits a network per task).
+    @torch.enable_grad()
     def fit(self,
-            dataset: Dataset,
+            dataset: Dataset | Sequence,
             optimizer: torch.optim.Optimizer,
             f_loss: LossFunType | None = None,
             lr_scheduler: _LRScheduler | LRScheduler | None = None,
             no_targets=False,
             num_epochs=None,
             num_steps=None,
-            dataset_val=None,
+            dataset_val: Dataset | Sequence | None = None,
             val_split=None,
             batch_size=32,
             batch_size_eval=None,
@@ -1450,6 +1565,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             eval_unnormalized_losses=False,
             unnormalized_max_hci=None,
             obtain_static_training_loss=False,
+            f_ci: CIFunType | None = mean_and_ci_clt,
             max_grad_norm: float | None = None,
             min_num_loss_vals_accumulate_grad: int | None = None,
             live_plot=False,
@@ -1504,7 +1620,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
               left from an earlier session does not stop the new one.
 
         Args:
-            `dataset` (Dataset): The training dataset.
+            `dataset` (Dataset | Sequence): The training dataset. 
             
             `optimizer`: The optimizer to use. 
 
@@ -1543,8 +1659,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             passes) to perform. Exactly one of `num_epochs` and `num_steps` must
             be provided.
 
-            `dataset_val` (Dataset | None): The validation dataset. At most one
-            of `val_split` and `dataset_val` can be provided.
+            `dataset_val` (Dataset | Sequence | None): The validation dataset.
+            At most one of `val_split` and `dataset_val` can be provided.
 
             `val_split` (float | None): Fraction of the training data to use for
             validation. Default is None, which means validation is only
@@ -1566,7 +1682,10 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             `num_steps_eval` (int | None): Number of steps between static metric
             evaluations. Here, "static" means that the network weights are the
             same across batches, i.e., there is no gradient noise. The
-            validation loss is an example of a static metric. 
+            validation loss is an example of a static metric. It is ignored
+            when no static metric is computed, i.e., without validation data,
+            `obtain_static_training_loss`, and `eval_unnormalized_losses` with
+            a normalizer.
 
             `num_steps_report_training_loss` (int | None): Every this many
             steps, the moving estimate of the training loss is printed. This
@@ -1638,7 +1757,9 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             `static_max_hci` (float | None): Maximum half-width of the
             confidence interval for static metric evaluations. If the half-width
             is below this threshold, the metric evaluation stops early, which
-            saves computation time.
+            saves computation time. The half-widths of these evaluations, which
+            are also printed in the log, assume that the loss values are i.i.d.;
+            see `evaluate`.
 
             `static_max_num_loss_vals` (int | None): Maximum number of loss
             values (each batch element contributes at least one loss value; cf.
@@ -1658,6 +1779,13 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             computed for fixed network weights every `num_steps_eval` steps.
             This allows one to see the training loss without the gradient noise.
             Default is False.
+
+            `f_ci` (CIFunType | None): function that computes the confidence
+            interval (CI) of the static loss evaluations (static training loss,
+            validation loss, and unnormalized variants), printed in the log (see
+            `CIFunType` in `defs.py` for its signature). The default is
+            `mean_and_ci_clt`; see its docstring for the method and its
+            assumptions. If None, no CI is computed.
 
             `max_grad_norm` (float | None): If provided, gradients are clipped
             to have maximum norm `max_grad_norm` during training.
@@ -1688,6 +1816,30 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             TrainingHistory: An object containing the training history.
         """
 
+        # Catch arguments passed in the wrong order, e.g. `fit(dataset, f_loss,
+        # optimizer)`, which otherwise fail much later with an obscure error.
+        if not isinstance(optimizer, torch.optim.Optimizer):
+            raise TypeError(
+                "`optimizer` must be a torch.optim.Optimizer, but got "
+                f"{type(optimizer).__name__}. Note that the argument order is "
+                "fit(dataset, optimizer, f_loss, ...); consider passing "
+                "`optimizer` and `f_loss` as keyword arguments.")
+        if f_loss is not None and not callable(f_loss):
+            raise TypeError(f"`f_loss` must be callable or None, but got "
+                            f"{type(f_loss).__name__}.")
+
+        # A sequence (e.g. a list) of examples is wrapped in a Dataset, as in
+        # `predict`.
+        if not isinstance(dataset, Dataset):
+            dataset = NeuralNet.NeuralNetDataset(dataset)
+        if dataset_val is not None and not isinstance(dataset_val, Dataset):
+            dataset_val = NeuralNet.NeuralNetDataset(dataset_val)
+
+        if f_ci is None and (static_max_hci is not None
+                             or unnormalized_max_hci is not None):
+            raise ValueError(
+                "`static_max_hci` and `unnormalized_max_hci` require `f_ci`.")
+
         def make_validation_data(dataset: Dataset, dataset_val,
                                  val_split) -> tuple[Dataset, Dataset | None]:
             assert val_split is None or dataset_val is None, \
@@ -1707,7 +1859,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     range(len(dataset) - num_examples_val, len(dataset)))
             return dataset_train, dataset_val
 
-        def resolve_fit_schedule(checkpoint_criterion, val,
+        def resolve_fit_schedule(checkpoint_criterion, val, has_static_metrics,
                                  num_steps_per_epoch, num_steps_checkpoint,
                                  num_steps_eval,
                                  num_steps_report_training_loss):
@@ -1717,6 +1869,9 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             Returns (checkpoint_criterion, num_steps_checkpoint,
                      num_steps_eval, num_steps_report_training_loss).
             Any of the three `num_steps_` constants may remain None on exit.
+            `num_steps_eval` is None on exit if `has_static_metrics` is False,
+            i.e., when no static metric would be computed, so that the log does
+            not show empty evaluations.
             
             The main rule that this function needs to ensure is the following:
             
@@ -1828,6 +1983,11 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 raise ValueError(
                     f"Invalid checkpoint_criterion: {checkpoint_criterion}")
 
+            if num_steps_eval is not None and not has_static_metrics:
+                gsim_logger.debug(
+                    "No static metric to evaluate: ignoring `num_steps_eval`.")
+                num_steps_eval = None
+
             return (checkpoint_criterion, num_steps_checkpoint, num_steps_eval,
                     num_steps_report_training_loss)
 
@@ -1848,12 +2008,17 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 )
 
         def get_log_loss_str(l_loss,
-                             hci=None,
+                             ci=None,
                              min_step_for_declaring_best=None):
             l_vals = [t[1] for t in l_loss]
-            str_val = f"{l_vals[-1]:.{num_significant_figures}g}"
-            if hci is not None:
-                str_val += f" ± {hci:.{num_significant_figures}g}"
+            nsf = num_significant_figures
+            str_val = f"{l_vals[-1]:.{nsf}g}"
+            if ci is not None:
+                lower, upper = ci
+                if np.isclose(upper - l_vals[-1], l_vals[-1] - lower):
+                    str_val += f" ± {(upper - lower) / 2:.{nsf}g}"
+                else:
+                    str_val += f" (CI [{lower:.{nsf}g}, {upper:.{nsf}g}])"
             if min_step_for_declaring_best is not None:
                 if l_loss[-1][0] < min_step_for_declaring_best:
                     return str_val
@@ -1933,52 +2098,64 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             if obtain_static_training_loss:
                 gsim_logger.info(
                     "│ Computing the static estimate of the training loss...")
-                m, hci = self._eval_static_metric(
+                m, ci = self._eval_static_metric(
                     dataloader_train_eval,
                     f_loss,
                     max_hci=static_max_hci,
-                    max_num_loss_vals=static_max_num_loss_vals)
+                    max_num_loss_vals=static_max_num_loss_vals,
+                    f_ci=f_ci)
                 hist.l_train_loss += [(ind_step, m)]
+                if ci is not None:
+                    hist.l_train_loss_ci += [(ind_step, *ci)]
                 l_str_log.append("train loss = " +
-                                 get_log_loss_str(hist.l_train_loss, hci))
+                                 get_log_loss_str(hist.l_train_loss, ci))
             if dataloader_val is not None:
                 gsim_logger.info("│ Computing the validation loss...")
-                m, hci = self._eval_static_metric(
+                m, ci = self._eval_static_metric(
                     dataloader_val,
                     f_loss,
                     max_hci=static_max_hci,
-                    max_num_loss_vals=static_max_num_loss_vals)
+                    max_num_loss_vals=static_max_num_loss_vals,
+                    f_ci=f_ci)
                 hist.l_val_loss += [(ind_step, m)]
+                if ci is not None:
+                    hist.l_val_loss_ci += [(ind_step, *ci)]
                 l_str_log.append("val loss = " +
-                                 get_log_loss_str(hist.l_val_loss, hci))
+                                 get_log_loss_str(hist.l_val_loss, ci))
                 if keep_best_val_weights:
                     save_weights_if_best_val(hist)
             if eval_unnormalized_losses and self.normalizer is not None:
                 gsim_logger.info(
                     "│ Computing the static estimate of the unnormalized training loss..."
                 )
-                m, hci = self._eval_static_metric(
+                m, ci = self._eval_static_metric(
                     dataloader_train_eval,
                     self.make_unnormalized_loss(f_loss),
                     max_hci=unnormalized_max_hci,
-                    max_num_loss_vals=static_max_num_loss_vals)
+                    max_num_loss_vals=static_max_num_loss_vals,
+                    f_ci=f_ci)
                 hist.l_unnormalized_train_loss += [(ind_step, m)]
+                if ci is not None:
+                    hist.l_unnormalized_train_loss_ci += [(ind_step, *ci)]
                 l_str_log.append(
                     "unnormalized train loss = " +
-                    get_log_loss_str(hist.l_unnormalized_train_loss, hci))
+                    get_log_loss_str(hist.l_unnormalized_train_loss, ci))
             if eval_unnormalized_losses and self.normalizer is not None and val:
                 gsim_logger.info(
                     "│ Computing the static estimate of the unnormalized validation loss..."
                 )
-                m, hci = self._eval_static_metric(
+                m, ci = self._eval_static_metric(
                     dataloader_val,
                     self.make_unnormalized_loss(f_loss),
                     max_hci=unnormalized_max_hci,
-                    max_num_loss_vals=static_max_num_loss_vals)
+                    max_num_loss_vals=static_max_num_loss_vals,
+                    f_ci=f_ci)
                 hist.l_unnormalized_val_loss += [(ind_step, m)]
+                if ci is not None:
+                    hist.l_unnormalized_val_loss_ci += [(ind_step, *ci)]
                 l_str_log.append(
                     "unnormalized val loss = " +
-                    get_log_loss_str(hist.l_unnormalized_val_loss, hci))
+                    get_log_loss_str(hist.l_unnormalized_val_loss, ci))
             gsim_logger.info(f"│ ")
             gsim_logger.info(f"│ Results: ")
             for s in l_str_log:
@@ -2060,24 +2237,19 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             if self.nn_folder is None:
                 return
             self.save_weights_to_path(self.weight_file_path)
-            save_optimizer_state(
-                self.optimizer_state_file_path)
+            save_optimizer_state(self.optimizer_state_file_path)
             if lr_scheduler is not None:
-                save_lr_scheduler_state(
-                    self.lr_scheduler_state_file_path)
+                save_lr_scheduler_state(self.lr_scheduler_state_file_path)
 
             hist.l_step_inds_checkpoints.append(ind_step)
             self.save_hist(hist)
 
         def load_checkpoint():
             assert self.nn_folder is not None
-            self.load_weights_from_path(
-                self.weight_file_path)
-            load_optimizer_state(
-                self.optimizer_state_file_path)
+            self.load_weights_from_path(self.weight_file_path)
+            load_optimizer_state(self.optimizer_state_file_path)
             if lr_scheduler is not None:
-                load_lr_scheduler_state(
-                    self.lr_scheduler_state_file_path)
+                load_lr_scheduler_state(self.lr_scheduler_state_file_path)
 
         def save_optimizer_state(path):
             torch.save({"state": optimizer.state_dict()}, path)
@@ -2128,7 +2300,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     ema = hist.compute_train_loss_me(
                         training_loss_forgetting_factor)
                     l_ref_tvals = [(s, ema[s])
-                                   for s in hist.l_reported_train_loss_me_steps]
+                                   for s in hist.l_reported_train_loss_me_steps
+                                   ]
             else:
                 l_ref_tvals = hist.l_val_loss
             l_vals = [t[1] for t in l_ref_tvals]
@@ -2177,10 +2350,13 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
         else:
             assert 0 <= training_loss_forgetting_factor < 1, "training_loss_forgetting_factor must be in [0, 1)."
 
+        has_static_metrics = (obtain_static_training_loss or val
+                              or (eval_unnormalized_losses
+                                  and self.normalizer is not None))
         (checkpoint_criterion, num_steps_checkpoint, num_steps_eval,
          num_steps_report_training_loss) = resolve_fit_schedule(
-             checkpoint_criterion, val, num_steps_per_epoch,
-             num_steps_checkpoint, num_steps_eval,
+             checkpoint_criterion, val, has_static_metrics,
+             num_steps_per_epoch, num_steps_checkpoint, num_steps_eval,
              num_steps_report_training_loss)
 
         # Fit the normalizer
@@ -2220,11 +2396,9 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                     f"Ignoring {self.stop_file_path}, created before this "
                     "session started.")
                 self._retire_stop_file()
-            load_optimizer_state(
-                self.optimizer_state_file_path)
+            load_optimizer_state(self.optimizer_state_file_path)
             if lr_scheduler is not None:
-                load_lr_scheduler_state(
-                    self.lr_scheduler_state_file_path)
+                load_lr_scheduler_state(self.lr_scheduler_state_file_path)
 
         # Live plotting
         lpprocess = None
@@ -2275,8 +2449,9 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
 
                 # Moving-metric reporting
                 if (num_steps_report_training_loss is not None and ind_step
-                        and ind_step % num_steps_report_training_loss == 0
-                    ) or (b_consider_saving_checkpoint and ind_step > 0):
+                        and ind_step % num_steps_report_training_loss
+                        == 0) or (b_consider_saving_checkpoint
+                                  and ind_step > 0):
                     # Not reported when ind_step == 0 because that potentially
                     # results in a very noisy value which may ruin reporting the
                     # best value so far.
@@ -2322,7 +2497,10 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
         # Terminate the plotting process if running
         if lpprocess is not None:
             lpprocess.terminate()
-            lpprocess.join()
+            lpprocess.join(timeout=5)
+            if lpprocess.is_alive():
+                lpprocess.kill()
+                lpprocess.join()
 
         return hist
 
@@ -2356,10 +2534,45 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 and ind_step % num_steps_checkpoint == 0)
 
     @staticmethod
-    def live_plot(nn_folder: str,
-                  interval=1000,
-                  background: bool = False,
-                  file_name: str | None = None) -> multiprocessing.Process | None:
+    def _plot_live(nn_folder: str,
+                   interval: int,
+                   file_name: str | None,
+                   in_background_process: bool = False):
+        """Shows a figure with the training history stored in `nn_folder` and
+        refreshes it every `interval` ms. It blocks until the figure is
+        closed.
+
+        `in_background_process` must be True when this function runs in the
+        process started by `live_plot(background=True)`, and False otherwise.
+        If True, the default SIGTERM handler of the process is restored, which
+        must not be done in the calling process of `live_plot`. The reason is
+        that the background process may inherit a SIGTERM handler that raises
+        KeyboardInterrupt (e.g. the one installed by run_experiment.py, which
+        is re-imported in the child when processes are spawned). Such an
+        exception is swallowed by the event loop of the figure, so
+        `Process.terminate()` would not stop the process and `fit` would wait
+        forever for it. Restoring the default handler makes SIGTERM terminate
+        the process.
+        """
+        if in_background_process:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+        def make_figure():
+            hist = NeuralNet.load_hist_from_folder(nn_folder, file_name)
+            return NeuralNet.plot_training_history(hist)[0]
+
+        G = GFigure.make_periodically_refreshing_figure(
+            f_make_figure=make_figure, interval=interval)
+        if G is not None:
+            G.plot()
+            G.show()
+
+    @staticmethod
+    def live_plot(
+            nn_folder: str,
+            interval=1000,
+            background: bool = False,
+            file_name: str | None = None) -> multiprocessing.Process | None:
         """
         It starts a figure that is periodically refreshed to show the latest
         training history stored in `nn_folder`.
@@ -2371,40 +2584,30 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             `interval`: refresh interval in milliseconds.
 
             `background`: If True, the live plot is started in a separate
-            process and a handle to this process is returned. 
+            process and a handle to this process is returned. Otherwise, this
+            function blocks until the figure is closed and returns None.
 
             `file_name`: name of the training-history file; defaults to
             `DEFAULT_HIST_FILE_NAME` (cf. `load_hist_from_folder`).
         """
+        if not background:
+            NeuralNet._plot_live(nn_folder, interval, file_name)
+            return None
 
-        def launch_in_background() -> 'multiprocessing.Process':
-            """
-            It starts a separate process that does the plotting.
-            """
-
-            # Start the live plotting in a separate process
-            plot_process = multiprocessing.Process(target=NeuralNet.live_plot,
-                                                   kwargs={
-                                                       "nn_folder": nn_folder,
-                                                       "interval": interval,
-                                                       "background": False,
-                                                       "file_name": file_name
-                                                   })
-            plot_process.start()
-            return plot_process
-
-        if background:
-            return launch_in_background()
-
-        def make_figure():
-            hist = NeuralNet.load_hist_from_folder(nn_folder, file_name)
-            return NeuralNet.plot_training_history(hist)[0]
-
-        G = GFigure.make_periodically_refreshing_figure(
-            f_make_figure=make_figure, interval=interval)
-        if G is not None:
-            G.plot()
-            G.show()
+        plot_process = multiprocessing.Process(target=NeuralNet._plot_live,
+                                               kwargs={
+                                                   "nn_folder": nn_folder,
+                                                   "interval": interval,
+                                                   "file_name": file_name,
+                                                   "in_background_process":
+                                                   True
+                                               })
+        # Daemonic, so that it is terminated when the parent process exits,
+        # e.g. when training is interrupted. Otherwise, the parent would wait
+        # for it at exit.
+        plot_process.daemon = True
+        plot_process.start()
+        return plot_process
 
     def set_diagnoser(self, diagnoser: Diagnoser | None):
         """
@@ -2545,7 +2748,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                               logx=False,
                               logy=False,
                               max_train_loss_me_points: int = 500,
-                              plot_num_loss_vals_per_step: bool = False):
+                              plot_num_loss_vals_per_step: bool = False,
+                              plot_lr: bool = True):
         """
         Plots the training history of a neural network.
 
@@ -2570,13 +2774,14 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 the first figure. This is useful e.g. to inspect gradient
                 accumulation, where the number of loss values per step can
                 exceed the batch size. Defaults to False.
+            plot_lr (bool, optional): If True, the first figure contains a
+                subplot with the learning rate. Defaults to True.
 
         Returns:
             list[GFigure]: A list of GFigure objects. The first figure shows
-            loss
-                curves (train_loss_me, train_loss, val_loss) and learning rate
-                evolution. Additional figures show unnormalized losses if
-                available.
+                the loss curves (training loss moving average, training loss,
+                validation loss) and, if `plot_lr`, the learning rate. An
+                additional figure shows the unnormalized losses if available.
         """
 
         def split_data_by_session_history(l_x, l_y, l_session_steps,
@@ -2661,14 +2866,87 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
 
             return l_x_solid, l_y_solid, l_x_dotted, l_y_dotted
 
-        def plot_keys(l_label_data, margin_coef=0.1):
-            """`l_label_data`: list of (label, lt_step_values) pairs."""
+        # Legends of the curves of the attributes of `hist`.
+        D_LEGENDS = {
+            "l_train_loss_me": "Training loss (moving average)",
+            "l_train_loss": "Training loss",
+            "l_val_loss": "Validation loss",
+            "l_unnormalized_train_loss": "Unnormalized training loss",
+            "l_unnormalized_val_loss": "Unnormalized validation loss",
+        }
+
+        def get_ci(hist: TrainingHistory, key: str) -> list | None:
+            """Returns the list of (ind_step, lower, upper) tuples with the
+            confidence intervals of `hist.<key>`, or None if `hist` contains
+            none, e.g. because they were not computed or because `hist` was
+            created with an older version of NeuralNet (before CIs were
+            stored)."""
+            return getattr(hist, f"{key}_ci", None) or None
+
+        def plot_keys(l_key_data, margin_coef=0.1):
+            """Returns a Subplot with one curve per entry of `l_key_data`.
+
+            Besides its arguments, this function uses the following arguments of
+            the enclosing `plot_training_history`:
+
+            - `hist.l_step_inds_started_training` and
+              `hist.l_step_inds_checkpoints`, which determine the steps of each
+              training session (cf. `get_session_history_steps`).
+
+            - `first_step_to_plot`, `logx`, and `logy`, which determine the axis
+              limits and scales.
+
+            Args:
+
+                `l_key_data`: list of (key, lt_step_values, lt_step_cis)
+                tuples, one per curve.
+
+                - `key` (str) identifies the curve, typically as the name of
+                  the attribute of `hist` that holds the values, e.g.
+                  "l_val_loss". The legend of the curve is `D_LEGENDS[key]`,
+                  or `key` itself if `D_LEGENDS` has no entry for it.
+
+                - `lt_step_values` is a list of (ind_step, value) tuples sorted
+                  by `ind_step`, e.g. `hist.l_val_loss`. Steps need not be
+                  consecutive. An empty list yields a placeholder curve, which
+                  is needed when the figure is refreshed in a live plot.
+
+                - `lt_step_cis` is None or a list of (ind_step, lower, upper)
+                  tuples, e.g. `get_ci(hist, "l_val_loss")`. If provided, the
+                  interval [lower, upper] is plotted as a band around the curve.
+                  Steps of `lt_step_values` without an interval get no band, and
+                  intervals at other steps are ignored.
+
+                `margin_coef`: the vertical margin added above and below the
+                plotted values, as a fraction of their range.
+
+            The values at steps that do not belong to the history of the current
+            session (cf. `get_session_history_steps`) are plotted with a dotted
+            line and the rest with a solid line.
+            """
+
+            def get_conf_bands(l_x, lt_step_cis) -> tuple[dict, dict]:
+                """Returns the confidence bands of the dotted and of the solid
+                curve packed in two dicts. Both are empty if `lt_step_cis` is
+                None or empty. Steps in `l_x` without a CI get NaN bounds, i.e.,
+                no band."""
+                if not lt_step_cis:
+                    return {}, {}
+                d_ci = {t[0]: (t[1], t[2]) for t in lt_step_cis}
+                l_lower = [d_ci.get(x, (np.nan, np.nan))[0] for x in l_x]
+                l_upper = [d_ci.get(x, (np.nan, np.nan))[1] for x in l_x]
+                _, l_lower_solid, _, l_lower_dotted = split_data_by_session_history(
+                    l_x, l_lower, l_session_steps, current_session_start)
+                _, l_upper_solid, _, l_upper_dotted = split_data_by_session_history(
+                    l_x, l_upper, l_session_steps, current_session_start)
+                return (dict(ylower=l_lower_dotted, yupper=l_upper_dotted),
+                        dict(ylower=l_lower_solid, yupper=l_upper_solid))
 
             def get_first_step_to_plot():
                 if first_step_to_plot is not None:
                     return first_step_to_plot
                 min_step = np.inf
-                for _, lt_step_values in l_label_data:
+                for _, lt_step_values, _ in l_key_data:
                     if len(lt_step_values) == 0:
                         continue
                     step_values = [t[0] for t in lt_step_values]
@@ -2680,7 +2958,7 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 min_y_value = np.inf
                 max_x_value = -np.inf
                 min_x_value = get_first_step_to_plot()
-                for _, lt_step_values in l_label_data:
+                for _, lt_step_values, _ in l_key_data:
                     # Keep those values within x range
                     lt_step_values = [(t[0], t[1]) for t in lt_step_values
                                       if t[0] >= min_x_value]
@@ -2700,7 +2978,8 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
             current_session_start = hist.l_step_inds_started_training[
                 -1] if hist.l_step_inds_started_training else 0
 
-            for ind_key, (label, lt_step_values) in enumerate(l_label_data):
+            for ind_key, (key, lt_step_values,
+                          lt_step_cis) in enumerate(l_key_data):
                 if len(lt_step_values) == 0:
                     # Add a placeholder to be modified later in case of dynamic plotting
                     s1.add_curve(yaxis=[np.nan], legend="_")
@@ -2714,16 +2993,21 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 l_x_solid, l_y_solid, l_x_dotted, l_y_dotted = split_data_by_session_history(
                     l_x, l_y, l_session_steps, current_session_start)
 
+                d_dotted_conf_band, d_solid_conf_band = get_conf_bands(
+                    l_x, lt_step_cis)
+
                 if l_x_dotted:
                     s1.add_curve(xaxis=l_x_dotted,
                                  yaxis=l_y_dotted,
                                  legend="_",
-                                 styles=f":#{ind_key}")
+                                 styles=f":#{ind_key}",
+                                 **d_dotted_conf_band)
                 if l_x_solid:
                     s1.add_curve(xaxis=l_x_solid,
                                  yaxis=l_y_solid,
-                                 legend=label,
-                                 styles=f"-#{ind_key}")
+                                 legend=D_LEGENDS.get(key, key),
+                                 styles=f"-#{ind_key}",
+                                 **d_solid_conf_band)
 
             # Set axis limits
             min_x_value, max_x_value, min_y_value, max_y_value = get_axis_limits(
@@ -2791,31 +3075,37 @@ class NeuralNet(nn.Module, Generic[InputType, OutputType, TargetType], ABC):
                 return [(s, l_ema[s]) for s in l_query_steps]
 
             l_train_loss_me = make_train_loss_me_points()
-            s1 = plot_keys([("l_train_loss_me", l_train_loss_me),
-                            ("l_train_loss", hist.l_train_loss),
-                            ("l_val_loss", hist.l_val_loss)])
+            s1 = plot_keys([
+                ("l_train_loss_me", l_train_loss_me, None),
+                ("l_train_loss", hist.l_train_loss,
+                 get_ci(hist, "l_train_loss")),
+                ("l_val_loss", hist.l_val_loss, get_ci(hist, "l_val_loss")),
+            ])
             plot_restored_checkpoints_and_session_starts(s1, hist)
-            s2 = Subplot(xlabel="Step",
-                         ylabel="Learning rate",
-                         sharex=True,
-                         logx=logx)
-            s2.xlim = s1.xlim
-            s2.add_curve(yaxis=hist.l_lr if len(hist.l_lr) > 0 else [np.nan])
             G = GFigure()
-            G.l_subplots = [s1, s2]
+            G.l_subplots = [s1]
+            if plot_lr:
+                s2 = Subplot(xlabel="Step",
+                             ylabel="Learning rate",
+                             sharex=True,
+                             logx=logx)
+                s2.xlim = s1.xlim
+                s2.add_curve(
+                    yaxis=hist.l_lr if len(hist.l_lr) > 0 else [np.nan])
+                G.l_subplots.append(s2)
             return G
 
         def plot_unnormalized_loss():
             l_keys = ["l_unnormalized_train_loss", "l_unnormalized_val_loss"]
-            l_label_data = []
+            l_key_data = []
             for key in l_keys:
                 lt_step_vals = getattr(hist, key)
                 if len(lt_step_vals):
-                    l_label_data.append((key, lt_step_vals))
-            if not len(l_label_data):
+                    l_key_data.append((key, lt_step_vals, get_ci(hist, key)))
+            if not len(l_key_data):
                 return None
             G = GFigure()
-            G.l_subplots = [plot_keys(l_label_data)]
+            G.l_subplots = [plot_keys(l_key_data)]
             return G
 
         def plot_num_loss_vals_per_step_subplot(G: GFigure):

@@ -469,6 +469,9 @@ class Curve:
         self.yaxis = yaxis
         self.mode = mode
         self.line = None  # Handle to the plotted line
+        # Handles to the plotted decorations (bands and whiskers), which are
+        # removed when the curve is plotted again.
+        self.l_decoration_artists = []
 
         # 2D
         self.ylower = ylower
@@ -491,7 +494,7 @@ class Curve:
         if self.is_3D:
             self._plot_3D(**kwargs)
         else:
-            self._plot_2D()
+            self._plot_2D(**kwargs)
 
     @staticmethod
     def _split_style(style):
@@ -513,7 +516,17 @@ class Curve:
             kwargs = dict()
         return style.split("#")[0], kwargs
 
-    def _plot_2D(self):
+    def _plot_2D(self, axes=None, **kwargs):
+
+        # Explicit axes, since the current axes may belong to another subplot
+        # when a figure is refreshed (e.g. in a live plot).
+        ax = axes if axes is not None else plt.gca()
+
+        # Remove the decorations of a previous plot of this curve. `getattr`
+        # for curves pickled before the attribute existed.
+        for artist in getattr(self, "l_decoration_artists", None) or []:
+            artist.remove()
+        self.l_decoration_artists = []
 
         # Decorations of the curve. `getattr` for curves pickled before the
         # attribute existed.
@@ -545,7 +558,7 @@ class Curve:
                                                                   == 'stem'):
 
             def plot_fun(*args, **kwargs):
-                return plt.stem(*args, **kwargs)
+                return ax.stem(*args, **kwargs)
 
             # stem does not take 'color' as an argument, but the color may be
             # specified through `style`
@@ -566,27 +579,18 @@ class Curve:
                 self.line.set_label(self.legend_str)
             else:
                 # First time the curve is plotted.
-                self.line, = plt.plot(*axis_args,
-                                      style,
-                                      label=self.legend_str,
-                                      **kwargs)
+                self.line, = ax.plot(*axis_args,
+                                     style,
+                                     label=self.legend_str,
+                                     **kwargs)
             color = self.line.get_color()
 
         # The decorations are plotted after the curve so that they take its
         # color rather than consuming further colors of the color cycle.
         def plot_band(lower, upper):
-            if len(axis_args) == 2:
-                plt.fill_between(self.xaxis,
-                                 lower,
-                                 upper,
-                                 alpha=0.2,
-                                 color=color)
-            else:
-                plt.fill_between(range(len(lower)),
-                                 lower,
-                                 upper,
-                                 alpha=0.2,
-                                 color=color)
+            x = self.xaxis if len(axis_args) == 2 else range(len(lower))
+            self.l_decoration_artists.append(
+                ax.fill_between(x, lower, upper, alpha=0.2, color=color))
 
         if self.yaxis is None:
             if ylower is not None and yupper is not None:
@@ -598,9 +602,9 @@ class Curve:
                 plot_band(self.yaxis, yupper)
 
         if whiskers is not None:
-            self._plot_whiskers(whiskers, color)
+            self._plot_whiskers(whiskers, color, ax)
 
-    def _plot_whiskers(self, whiskers, color):
+    def _plot_whiskers(self, whiskers, color, ax):
         """Draws one box-and-whisker plot per entry of `whiskers` at the
         corresponding point of the x-axis, in the given color."""
         if ((type(self.xaxis) == list) or
@@ -622,15 +626,18 @@ class Curve:
         d_line_props = {'color': color}
         # `manage_ticks=False` leaves the ticks as they are (by default,
         # `bxp` places a tick with a label at every box).
-        plt.gca().bxp(l_stats,
-                      positions=positions,
-                      widths=width,
-                      showfliers=False,
-                      manage_ticks=False,
-                      boxprops=d_line_props,
-                      whiskerprops=d_line_props,
-                      capprops=d_line_props,
-                      medianprops=d_line_props)
+        d_artists = ax.bxp(l_stats,
+                           positions=positions,
+                           widths=width,
+                           showfliers=False,
+                           manage_ticks=False,
+                           boxprops=d_line_props,
+                           whiskerprops=d_line_props,
+                           capprops=d_line_props,
+                           medianprops=d_line_props)
+        self.l_decoration_artists += [
+            artist for l_artists in d_artists.values() for artist in l_artists
+        ]
 
     def _plot_3D(self, axes=None, interpolation="none", zlim=None):
 
@@ -834,7 +841,7 @@ class Subplot:
         if "ylabel" in kwargs:
             self.ylabel = kwargs["ylabel"]
         if "zlabel" in kwargs:
-            self.ylabel = kwargs["zlabel"]
+            self.zlabel = kwargs["zlabel"]
 
     def add_curve(self,
                   xaxis=[],
@@ -1549,6 +1556,10 @@ class GFigure:
                 self._animation_has_started = True
                 timer = self.plt_fig.canvas.new_timer(
                     interval=self.animation_interval)
+                # Keep a reference to the timer. Otherwise, only the closure
+                # `update` refers to it, and the garbage collector frees both,
+                # which silently stops the animation.
+                self._animation_timer = timer
 
                 def update():
                     # This wrapper allows f_update to receive the timer to
@@ -1663,6 +1674,8 @@ class GFigure:
                     for curve_src, curve_dest in zip(subplot_src.l_curves,
                                                      subplot_dest.l_curves):
                         curve_dest.line = curve_src.line
+                        curve_dest.l_decoration_artists = getattr(
+                            curve_src, "l_decoration_artists", [])
 
         gfig = f_make_figure()
 
@@ -2060,32 +2073,37 @@ def plot_example_figure(ind_example):
 
     elif ind_example == 18:
         if __package__:
-            from .include.utils.statistics import mean_and_ci
+            from .include.utils.statistics import mean_and_ci_clt
         else:
-            from include.utils.statistics import mean_and_ci
+            from include.utils.statistics import mean_and_ci_clt
 
         # Running averages of one realization of constant + Gaussian noise.
         max_num_samples = 200
         true_mean = 2.0
         noise_std = 1.0
         rng = np.random.default_rng(0)
-        # mean_and_ci requires at least two samples to estimate the variance.
+        # mean_and_ci_clt requires at least two samples to estimate the variance.
         v_num_samples = np.arange(2, max_num_samples + 1)
         v_samples = true_mean + rng.normal(scale=noise_std,
                                           size=max_num_samples)
         # Compute the mean and 95% CI for each prefix of the same realization.
-        v_mean, v_half_width = np.array([
-            mean_and_ci(v_samples[:num_samples])
+        l_mean_and_ci = [
+            mean_and_ci_clt(v_samples[:num_samples])
             for num_samples in v_num_samples
-        ]).T
-        G = GFigure(xaxis=v_num_samples,
-                    yaxis=v_mean,
-                    ylower=v_mean - v_half_width,
-                    yupper=v_mean + v_half_width,
-                    xlabel='Number of samples N',
-                    ylabel='Estimated constant',
-                    title='Average of noisy observations of a constant and CI error bands',
-                    legend='Running average and 95% CI')
+        ]
+        v_mean = np.array([mean for mean, _ in l_mean_and_ci])
+        v_lower = np.array([lower for _, (lower, _) in l_mean_and_ci])
+        v_upper = np.array([upper for _, (_, upper) in l_mean_and_ci])
+        G = GFigure(
+            xaxis=v_num_samples,
+            yaxis=v_mean,
+            ylower=v_lower,
+            yupper=v_upper,
+            xlabel='Number of samples N',
+            ylabel='Estimated constant',
+            title=
+            'Average of noisy observations of a constant and CI error bands',
+            legend='Running average and 95% CI')
         G.add_curve(xaxis=v_num_samples,
                     yaxis=np.full(len(v_num_samples), true_mean),
                     styles='--k',

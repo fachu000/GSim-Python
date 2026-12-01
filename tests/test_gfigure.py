@@ -336,3 +336,61 @@ def test_add_whiskers_curve_custom_stats_and_yaxis():
 def test_add_whiskers_curve_wrong_xaxis_length():
     with pytest.raises(ValueError):
         GFigure().add_whiskers_curve(np.random.randn(3, 10), xaxis=[0, 1])
+
+
+def test_refreshing_figure_draws_decorations_on_their_subplot_once():
+    """When a periodically refreshing figure (e.g. a live plot) is updated, the
+    bands and whiskers of a curve are drawn on its own subplot rather than on
+    the current axes, and those of the previous refresh are removed."""
+    num_refreshes = 0
+
+    def make_figure():
+        G = GFigure(num_subplot_rows=2)
+        G.select_subplot(0)
+        G.add_curve(xaxis=[0, 1, 2],
+                    yaxis=[1., 2., 3.],
+                    ylower=[0.5, 1.5, 2.5],
+                    yupper=[1.5, 2.5, 3.5 + num_refreshes],
+                    whiskers=L_WHISKERS)
+        G.select_subplot(1)
+        G.add_curve(xaxis=[0, 1, 2], yaxis=[3., 2., 1.])
+        return G
+
+    G = GFigure.make_periodically_refreshing_figure(make_figure)
+    G.plot()
+    l_axes = [s.axes for s in G.l_subplots]
+    l_counts = [(len(ax.collections), len(ax.lines)) for ax in l_axes]
+    for _ in range(3):
+        num_refreshes += 1
+        G.f_update()
+        G.plot()
+        assert [(len(ax.collections), len(ax.lines))
+                for ax in l_axes] == l_counts
+    assert l_counts[1][0] == 0
+    plt.close("all")
+
+
+def test_refreshing_figure_keeps_its_timer_alive():
+    """The timer of a periodically refreshing figure must survive a garbage
+    collection; otherwise the figure silently stops refreshing."""
+    import gc
+    import weakref
+
+    G = GFigure.make_periodically_refreshing_figure(
+        lambda: GFigure(yaxis=[1., 2.]))
+    G.plot()
+    timers = [
+        weakref.ref(obj) for obj in gc.get_objects()
+        if type(obj).__name__.startswith("Timer")
+    ]
+    assert timers
+    gc.collect()
+    assert any(ref() is not None for ref in timers)
+    plt.close("all")
+
+
+def test_update_properties_sets_the_zlabel():
+    from gsim.gfigure import Subplot
+    subplot = Subplot(ylabel="y")
+    subplot.update_properties(zlabel="z")
+    assert subplot.zlabel == "z" and subplot.ylabel == "y"
